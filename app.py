@@ -203,7 +203,7 @@ def verify_merkle_proof(leaf_hash, proof, trusted_root: bytes, hash_fn) -> bool:
         current = hash_fn(sibling + current) if side == "left" else hash_fn(current + sibling)
     return current == trusted_root
 
-# --- Helper: Similarity & Automatic Attack Classification for Tab 3 ---
+# --- Helper: Similarity & Multi-Vector Combination Attack Analyzer for Tab 3 ---
 def compute_string_similarity(a: str, b: str) -> float:
     if not a and not b:
         return 100.0
@@ -256,6 +256,110 @@ def find_closest_record(query_str: str, ing: dict, mode: str):
             best_ref = ref_val
 
     return best_idx, best_score, best_ref
+
+def extract_char_edit_vectors(reference: str, tampered: str) -> list[str]:
+    """
+    Decompose exact character-level differences into primitive vectors:
+    - Modification (in-place character replacement)
+    - Insertion (+N characters added)
+    - Deletion (-M characters removed)
+    """
+    matcher = SequenceMatcher(None, reference, tampered)
+    inserted = 0
+    deleted = 0
+    modified = 0
+
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "insert":
+            inserted += (j2 - j1)
+        elif tag == "delete":
+            deleted += (i2 - i1)
+        elif tag == "replace":
+            orig_span = i2 - i1
+            new_span = j2 - j1
+            overlap = min(orig_span, new_span)
+            modified += overlap
+            if new_span > orig_span:
+                inserted += (new_span - orig_span)
+            elif orig_span > new_span:
+                deleted += (orig_span - new_span)
+
+    vectors = []
+    if modified > 0:
+        vectors.append(f"Modification ({modified} char{'s' if modified > 1 else ''})")
+    if inserted > 0:
+        vectors.append(f"Insertion (+{inserted} char{'s' if inserted > 1 else ''})")
+    if deleted > 0:
+        vectors.append(f"Deletion (-{deleted} char{'s' if deleted > 1 else ''})")
+    return vectors
+
+def classify_attack_comprehensive(
+    original_val: str,
+    user_payload: str,
+    target_idx: int,
+    closest_idx: int,
+    sim_pct: float,
+    closest_ref: str,
+    is_hash_mode: bool,
+    hash_algo_label: str
+):
+    """
+    Automatically detect single or multi-vector combination attacks:
+    - Pure Insertion / Deletion / Modification / Reordering
+    - Combination of Modification + Deletion, Modification + Insertion, Insertion + Deletion,
+      Modification + Insertion + Deletion
+    - Reordering + Modification / Insertion / Deletion (when payload originated from another row
+      and was also edited)
+    """
+    if user_payload == original_val:
+        return False, False, "Authentic (No Tampering)"
+
+    prefix = f"Hash " if is_hash_mode else ""
+    algo_tag = f" [{hash_algo_label}]" if is_hash_mode else ""
+
+    # Complete wipe of content/digest
+    if user_payload == "" and len(original_val) > 0:
+        return True, False, f"{prefix}Full Deletion Attack{algo_tag} (All {len(original_val)} chars wiped on Record #{target_idx})"
+
+    # Check if the payload originated from a DIFFERENT row (Reordering / Displacement)
+    # Compare against original_val vs closest_ref
+    sim_to_own = compute_string_similarity(user_payload, original_val)
+    is_cross_record_reordering = (
+        closest_idx != target_idx
+        and (sim_pct == 100.0 or (sim_pct >= 75.0 and sim_pct > sim_to_own + 15.0))
+    )
+
+    if is_cross_record_reordering:
+        if sim_pct == 100.0:
+            return (
+                True,
+                True,
+                f"{prefix}Reordering Attack{algo_tag} (Record #{closest_idx} swapped into #{target_idx})"
+            )
+        # Reordering combined with character-level edits against the displaced source record
+        vectors = [f"Reordering (from Record #{closest_idx})"] + extract_char_edit_vectors(closest_ref, user_payload)
+        return (
+            True,
+            True,
+            f"{prefix}Combination Attack{algo_tag}: {' + '.join(vectors)} on Record #{target_idx}"
+        )
+
+    # Same-record character-level analysis (single or multi-vector combination)
+    vectors = extract_char_edit_vectors(original_val, user_payload)
+    if len(vectors) > 1:
+        return (
+            True,
+            False,
+            f"{prefix}Combination Attack{algo_tag}: {' + '.join(vectors)} on Record #{target_idx}"
+        )
+    elif len(vectors) == 1:
+        return (
+            True,
+            False,
+            f"{prefix}{vectors[0]} Attack{algo_tag} on Record #{target_idx}"
+        )
+
+    return True, False, f"{prefix}Tampering Attack{algo_tag} on Record #{target_idx}"
 
 # --- Helper: Build Downloadable Export Payloads (JSON & CSV, Combined & Separate) ---
 def build_export_bundles(ing: dict):
@@ -913,11 +1017,11 @@ elif selected_step == STEP_LABELS[2]:
         if "t3_input_box" not in st.session_state:
             st.session_state["t3_input_box"] = get_record_field_value(ing, st.session_state["t3_target_idx"], st.session_state["t3_sample_type"])
 
-        st.markdown("#### 1️⃣ Inspect & Edit Record Payload (Automatic Attack Classification)")
+        st.markdown("#### 1️⃣ Inspect & Edit Record Payload (Single & Multi-Vector Combination Attack Detection)")
         st.caption(
             f"Select any row (`0` to `{n_records - 1}`) or click **Get Random Sample**, and choose either **Plaintext** or a specific hash "
-            "(**SHA-256**, **Keccak-256**, **BLAKE3**). Adding characters classifies as **Insertion**, removing characters as **Deletion**, "
-            "and changing characters while keeping the exact same length as **Modification**."
+            "(**SHA-256**, **Keccak-256**, **BLAKE3**). The engine automatically identifies single attacks (**Insertion**, **Deletion**, **Modification**, **Reordering**) "
+            "as well as any **Combination Attack** (e.g., *Modification + Deletion*, *Modification + Insertion*, *Insertion + Deletion*, *Modification + Insertion + Deletion*, or *Reordering + Edits*)."
         )
 
         ctrl_c1, ctrl_c2, ctrl_c3 = st.columns([1.5, 2, 1.5])
@@ -951,70 +1055,43 @@ elif selected_step == STEP_LABELS[2]:
             original_val = get_record_field_value(ing, target_idx, sample_source_type)
             closest_idx, sim_pct, closest_ref = find_closest_record(user_payload, ing, sample_source_type)
 
-            # Build candidate dataset & automatically classify the attack
+            is_hash_mode = (sample_source_type != "Plaintext") or is_hex_digest(user_payload)
+            hash_algo_label = sample_source_type.replace(" Hash", "") if sample_source_type != "Plaintext" else "Hex Digest"
+
+            is_attack, is_reordering, auto_attack_type = classify_attack_comprehensive(
+                original_val=original_val,
+                user_payload=user_payload,
+                target_idx=target_idx,
+                closest_idx=closest_idx,
+                sim_pct=sim_pct,
+                closest_ref=closest_ref,
+                is_hash_mode=is_hash_mode,
+                hash_algo_label=hash_algo_label
+            )
+
+            # Build candidate dataset & apply the detected tampering to SQLite + Merkle trees
             records_copy = [dict(r) for r in records]
             sim_conn = sqlite3.connect(":memory:")
             ing["central_conn"].backup(sim_conn)
             sim_anchor = dict(ing["central_anchor"])
-
             injected_forged_hash = None
-            is_attack = False
-            auto_attack_type = "Authentic (No Tampering)"
 
-            is_hash_mode = (sample_source_type != "Plaintext") or is_hex_digest(user_payload)
-            hash_algo_label = sample_source_type.replace(" Hash", "") if sample_source_type != "Plaintext" else "Hex Digest"
-
-            # Case 1: Exact match with the original record -> Authentic (No Attack)
-            if user_payload == original_val:
-                is_attack = False
-                auto_attack_type = "Authentic (No Tampering)"
-
-            # Case 2: Exact match with a DIFFERENT record index -> Reordering / Swap
-            elif sim_pct == 100.0 and closest_idx != target_idx:
-                is_attack = True
-                if is_hash_mode:
-                    auto_attack_type = f"Hash Reordering Attack [{hash_algo_label}] (Record #{closest_idx} digest swapped into #{target_idx})"
+            if is_attack:
+                if is_reordering and not is_hash_mode:
+                    # Swap/displace row in candidate dataset
+                    records_copy[target_idx], records_copy[closest_idx] = records_copy[closest_idx], records_copy[target_idx]
+                    if sim_pct < 100.0:
+                        records_copy[target_idx][target_col] = user_payload
+                    sim_conn.close()
+                    sim_conn, _, _, _ = setup_central_baseline(records_copy, csv_cols, sql_cols)
+                elif is_hash_mode:
                     injected_forged_hash = user_payload.strip().removeprefix("0x").removeprefix("0X")
                     sim_conn.execute("UPDATE logs SET entry_hash=? WHERE idx=?", (injected_forged_hash, target_idx))
                     sim_conn.commit()
                 else:
-                    auto_attack_type = f"Reordering Attack (Record #{closest_idx} swapped into #{target_idx})"
-                    records_copy[target_idx], records_copy[closest_idx] = records_copy[closest_idx], records_copy[target_idx]
-                    sim_conn.close()
-                    sim_conn, _, _, _ = setup_central_baseline(records_copy, csv_cols, sql_cols)
-
-            # Case 3: Hash Digest Editing -> Classified specifically into Insertion, Deletion, or Modification
-            elif is_hash_mode:
-                is_attack = True
-                orig_len = len(original_val)
-                new_len = len(user_payload)
-                if new_len > orig_len:
-                    auto_attack_type = f"Hash Insertion Attack [{hash_algo_label}] (+{new_len - orig_len} hex char(s) added in Record #{target_idx})"
-                elif new_len < orig_len:
-                    auto_attack_type = f"Hash Deletion Attack [{hash_algo_label}] (-{orig_len - new_len} hex char(s) removed in Record #{target_idx})"
-                else:
-                    auto_attack_type = f"Hash Modification Attack [{hash_algo_label}] (hex char(s) altered, length unchanged at {new_len} chars in Record #{target_idx})"
-
-                injected_forged_hash = user_payload.strip().removeprefix("0x").removeprefix("0X")
-                sim_conn.execute("UPDATE logs SET entry_hash=? WHERE idx=?", (injected_forged_hash, target_idx))
-                sim_conn.commit()
-
-            # Case 4: Character-level Plaintext Tampering inside the row
-            else:
-                is_attack = True
-                orig_len = len(original_val)
-                new_len = len(user_payload)
-
-                if new_len > orig_len:
-                    auto_attack_type = f"Insertion Attack (+{new_len - orig_len} char(s) added in Record #{target_idx})"
-                elif new_len < orig_len:
-                    auto_attack_type = f"Deletion Attack (-{orig_len - new_len} char(s) removed in Record #{target_idx})"
-                else:
-                    auto_attack_type = f"Modification Attack (character(s) altered, length unchanged at {new_len} chars in Record #{target_idx})"
-
-                records_copy[target_idx][target_col] = user_payload
-                sim_conn.execute(f"UPDATE logs SET {target_sql}=? WHERE idx=?", (user_payload, target_idx))
-                sim_conn.commit()
+                    records_copy[target_idx][target_col] = user_payload
+                    sim_conn.execute(f"UPDATE logs SET {target_sql}=? WHERE idx=?", (user_payload, target_idx))
+                    sim_conn.commit()
 
             # Only trigger the >= 90% similarity alert when an actual attack/tampering occurred
             high_similarity_alert = is_attack and (sim_pct >= 90.0)
