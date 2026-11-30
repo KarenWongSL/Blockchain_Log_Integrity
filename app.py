@@ -276,16 +276,16 @@ with st.sidebar:
 
 tab1, tab2, tab3, tab4 = st.tabs([
     "1️⃣ Ingestion & All 3 Hashes (SHA-256 / Keccak / BLAKE3)",
-    "2️⃣ Merkle Trees & EVM Anchoring",
+    "2️⃣ EVM Smart Contract Anchoring",
     "3️⃣ Attack Simulation & Audit",
     "4️⃣ Dual $O(\log N)$ Inclusion Proof"
 ])
 
 # ------------------------------------------------------------------------------
-# TAB 1: MODULE 1 & 2 — INGESTION, CENTRALIZED SHA-256 BASELINE & LEAF HASHES
+# TAB 1: MODULE 1, 2 & 3 — INGESTION, BASELINE & ALL 3 HASH METADATA
 # ------------------------------------------------------------------------------
 with tab1:
-    st.subheader("Step 1: Ingest Logs, Seal Centralized SHA-256 Baseline & Compute Leaf Hashes")
+    st.subheader("Step 1: Ingest Logs, Compute All 3 Hash Pipelines & Compare Batch Metadata")
     col1, col2 = st.columns([2, 1])
     with col1:
         uploaded_file = st.file_uploader("Upload Structured Log CSV", type=["csv"])
@@ -312,6 +312,7 @@ with tab1:
         
         if st.button("Ingest & Compute SHA-256, Keccak-256, and BLAKE3 Hashes", type="primary"):
             subset_df = raw_df.iloc[:batch_size].copy()
+            sealed_ts = int(time.time())
             
             # 1. Module 1: Ingestion & Salt Generation
             df, records, csv_cols, sql_cols, target_col = ingest_dataframe(subset_df, seed=42)
@@ -321,14 +322,37 @@ with tab1:
             central_conn, central_anchor, sha_entry_hexes = setup_central_baseline(records, csv_cols, sql_cols)
             sha_ms = (time.perf_counter() - t_sha) * 1000
 
-            # 3. Module 3 Leaf Hashes: Keccak-256 & BLAKE3
+            # 3. Module 3A: Keccak-256 Leaves & Merkle Tree
             t_k = time.perf_counter()
             k_leaves = [hash_record(r, csv_cols, keccak256) for r in records]
-            k_leaf_ms = (time.perf_counter() - t_k) * 1000
+            k_tree = build_merkle_tree(k_leaves, keccak256)
+            k_root = k_tree[-1][0]
+            k_ms = (time.perf_counter() - t_k) * 1000
 
+            # 4. Module 3B: BLAKE3 Leaves & Merkle Tree
             t_b = time.perf_counter()
             b_leaves = [hash_record(r, csv_cols, blake3_256) for r in records]
-            b_leaf_ms = (time.perf_counter() - t_b) * 1000
+            b_tree = build_merkle_tree(b_leaves, blake3_256)
+            b_root = b_tree[-1][0]
+            b_ms = (time.perf_counter() - t_b) * 1000
+
+            k_meta = {
+                "algorithm": "Keccak-256",
+                "count": len(records),
+                "merkle_root": k_root.hex(),
+                "tree_height": len(k_tree) - 1,
+                "salt_bytes": SALT_BYTES,
+                "computed_at_unix": sealed_ts
+            }
+
+            b_meta = {
+                "algorithm": "BLAKE3",
+                "count": len(records),
+                "merkle_root": b_root.hex(),
+                "tree_height": len(b_tree) - 1,
+                "salt_bytes": SALT_BYTES,
+                "computed_at_unix": sealed_ts
+            }
 
             st.session_state["ingested"] = {
                 "df": df,
@@ -341,12 +365,17 @@ with tab1:
                 "central_anchor": central_anchor,
                 "sha_entry_hexes": sha_entry_hexes,
                 "k_leaves": k_leaves,
+                "k_tree": k_tree,
+                "k_root": k_root,
+                "k_meta": k_meta,
                 "b_leaves": b_leaves,
-                "timings": {"sha_ms": sha_ms, "k_leaf_ms": k_leaf_ms, "b_leaf_ms": b_leaf_ms}
+                "b_tree": b_tree,
+                "b_root": b_root,
+                "b_meta": b_meta,
+                "timings": {"sha_ms": sha_ms, "k_ms": k_ms, "b_ms": b_ms}
             }
-            # Clear stale anchored state if user re-ingests a new batch
             st.session_state.pop("sealed", None)
-            st.success(f"Ingested **{len(records)}** records, sealed Centralized SHA-256 SQLite DB, and computed all 3 hash digests! Target column: **`{target_col}`**")
+            st.success(f"Ingested **{len(records)}** records and computed all 3 cryptographic digests & Merkle roots! Target column: **`{target_col}`**")
 
     if "ingested" in st.session_state:
         ing = st.session_state["ingested"]
@@ -354,8 +383,8 @@ with tab1:
 
         c1, c2, c3 = st.columns(3)
         c1.metric("Centralized SHA-256 DB Seal", f"{t['sha_ms']:.2f} ms")
-        c2.metric("Keccak-256 Leaf Hashing", f"{t['k_leaf_ms']:.2f} ms")
-        c3.metric("BLAKE3 Leaf Hashing", f"{t['b_leaf_ms']:.2f} ms")
+        c2.metric("Keccak-256 Leaves + Tree", f"{t['k_ms']:.2f} ms")
+        c3.metric("BLAKE3 Leaves + Tree", f"{t['b_ms']:.2f} ms", delta=f"{t['k_ms']/max(t['b_ms'], 1e-6):.1f}x faster vs Keccak")
 
         preview_rows = []
         for idx, r in enumerate(ing["records"][:10]):
@@ -369,34 +398,32 @@ with tab1:
             })
         st.dataframe(pd.DataFrame(preview_rows), use_container_width=True)
 
-        with st.expander("View Centralized SQLite Anchor Metadata (SHA-256)"):
-            st.json(ing["central_anchor"])
+        with st.expander("View Batch Metadata Comparison (SHA-256 vs. Keccak-256 vs. BLAKE3)", expanded=True):
+            m_col1, m_col2, m_col3 = st.columns(3)
+            with m_col1:
+                st.markdown("**🏢 Centralized SQLite (SHA-256)**")
+                st.json(ing["central_anchor"])
+            with m_col2:
+                st.markdown("**⛓️ Keccak-256 Merkle Metadata**")
+                st.json(ing["k_meta"])
+            with m_col3:
+                st.markdown("**⚡ BLAKE3 Merkle Metadata**")
+                st.json(ing["b_meta"])
 
 # ------------------------------------------------------------------------------
-# TAB 2: MODULES 3 & 4 — MERKLE TREE CONSTRUCTION & EVM ANCHORING
+# TAB 2: MODULE 4 — EVM SMART CONTRACT ANCHORING
 # ------------------------------------------------------------------------------
 with tab2:
-    st.subheader("Step 2: Build Keccak-256 & BLAKE3 Merkle Trees and Anchor on EVM")
+    st.subheader("Step 2: Anchor Keccak-256 & BLAKE3 Merkle Roots onto Ethereum Smart Contract")
     if "ingested" not in st.session_state:
         st.warning("⬅️ Please ingest and hash a dataset in **Step 1** first.")
     else:
         ing = st.session_state["ingested"]
-        if st.button("Build Merkle Trees & Anchor Both Roots to Blockchain", type="primary"):
+        if st.button("Anchor Both Merkle Roots to Blockchain (LogRegistry)", type="primary"):
             records = ing["records"]
+            k_root = ing["k_root"]
+            b_root = ing["b_root"]
 
-            # 1. Module 3A: Keccak-256 Merkle Tree
-            t1 = time.perf_counter()
-            k_tree = build_merkle_tree(ing["k_leaves"], keccak256)
-            k_root = k_tree[-1][0]
-            k_tree_ms = (time.perf_counter() - t1) * 1000
-
-            # 2. Module 3B: BLAKE3 Merkle Tree
-            t2 = time.perf_counter()
-            b_tree = build_merkle_tree(ing["b_leaves"], blake3_256)
-            b_root = b_tree[-1][0]
-            b_tree_ms = (time.perf_counter() - t2) * 1000
-
-            # 3. Module 4: Anchor BOTH roots to Local EVM Smart Contract
             k_batch_id = st.session_state.get("next_batch_id", 1)
             b_batch_id = k_batch_id + 1
             st.session_state["next_batch_id"] = b_batch_id + 1
@@ -414,20 +441,18 @@ with tab2:
             st.session_state["sealed"] = {
                 "keccak": {
                     "batch_id": k_batch_id,
-                    "tree": k_tree,
+                    "tree": ing["k_tree"],
                     "root": k_root,
                     "tx_hash": "0x" + rec_k.transactionHash.hex().removeprefix("0x"),
                     "gas_used": rec_k.gasUsed,
-                    "tree_ms": k_tree_ms,
                     "anchor_ms": k_anchor_ms
                 },
                 "blake3": {
                     "batch_id": b_batch_id,
-                    "tree": b_tree,
+                    "tree": ing["b_tree"],
                     "root": b_root,
                     "tx_hash": "0x" + rec_b.transactionHash.hex().removeprefix("0x"),
                     "gas_used": rec_b.gasUsed,
-                    "tree_ms": b_tree_ms,
                     "anchor_ms": b_anchor_ms
                 }
             }
@@ -439,8 +464,8 @@ with tab2:
             b = s["blake3"]
 
             m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Keccak-256 Tree Build", f"{k['tree_ms']:.2f} ms")
-            m2.metric("BLAKE3 Tree Build", f"{b['tree_ms']:.2f} ms", delta=f"{k['tree_ms']/max(b['tree_ms'], 1e-6):.1f}x faster")
+            m1.metric("Keccak-256 Tx Latency", f"{k['anchor_ms']:.2f} ms")
+            m2.metric("BLAKE3 Tx Latency", f"{b['anchor_ms']:.2f} ms")
             m3.metric("Keccak-256 Anchor Gas", f"{k['gas_used']:,}")
             m4.metric("BLAKE3 Anchor Gas", f"{b['gas_used']:,}")
 
@@ -453,6 +478,8 @@ with tab2:
                     "batchId": k["batch_id"],
                     "merkleRoot": "0x" + bytes(onchain_k[0]).hex(),
                     "recordCount": onchain_k[1],
+                    "onChainTimestamp": onchain_k[2],
+                    "submitter": onchain_k[3],
                     "gasUsed": k["gas_used"],
                     "txHash": k["tx_hash"]
                 })
@@ -464,6 +491,8 @@ with tab2:
                     "batchId": b["batch_id"],
                     "merkleRoot": "0x" + bytes(onchain_b[0]).hex(),
                     "recordCount": onchain_b[1],
+                    "onChainTimestamp": onchain_b[2],
+                    "submitter": onchain_b[3],
                     "gasUsed": b["gas_used"],
                     "txHash": b["tx_hash"]
                 })
@@ -474,7 +503,7 @@ with tab2:
 with tab3:
     st.subheader("Step 3: Live Attack Simulation & Security Audit")
     if "sealed" not in st.session_state:
-        st.warning("⬅️ Please build Merkle trees and anchor them in **Step 2** first.")
+        st.warning("⬅️ Please anchor the Merkle roots in **Step 2** first.")
     else:
         ing = st.session_state["ingested"]
         s = st.session_state["sealed"]
@@ -603,7 +632,7 @@ with tab4:
     st.write("Verify a single log record simultaneously against both the **Keccak-256** and **BLAKE3** on-chain Merkle roots.")
     
     if "sealed" not in st.session_state:
-        st.warning("⬅️ Please build Merkle trees and anchor them in **Step 2** first.")
+        st.warning("⬅️ Please anchor the Merkle roots in **Step 2** first.")
     else:
         ing = st.session_state["ingested"]
         s = st.session_state["sealed"]
