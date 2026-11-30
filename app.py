@@ -207,13 +207,11 @@ def build_export_bundles(ing: dict):
     records = ing["records"]
     csv_cols = ing["csv_cols"]
 
-    # JSON structures
     combined_records_json = []
     sha_records_json = []
     keccak_records_json = []
     blake3_records_json = []
 
-    # Flat CSV rows (preserve exact original column names + hashed digests + metadata)
     combined_rows_csv = []
     sha_rows_csv = []
     keccak_rows_csv = []
@@ -230,7 +228,6 @@ def build_export_bundles(ing: dict):
         k_hex = ing["k_leaves"][idx].hex()
         b_hex = ing["b_leaves"][idx].hex()
 
-        # --- JSON Records ---
         combined_records_json.append({
             "record_index": r["record_index"],
             "original_plaintext": plaintext_obj,
@@ -270,7 +267,6 @@ def build_export_bundles(ing: dict):
             }
         })
 
-        # --- Flat CSV Rows (Original Column Names Preserved) ---
         combined_rows_csv.append({
             "record_index": r["record_index"],
             **plaintext_obj,
@@ -657,7 +653,6 @@ if selected_step == STEP_LABELS[0]:
                 st.markdown("**⚡ BLAKE3 Merkle Metadata**")
                 st.json(ing["b_meta"])
 
-        # --- Download Section with File Format Selector (JSON vs. CSV) ---
         st.markdown("### 📥 Export Cryptographic Output (Metadata + Plaintext + Hashed Digests)")
         fmt_choice = st.radio(
             "Select Preferred Export File Format:",
@@ -704,9 +699,9 @@ if selected_step == STEP_LABELS[0]:
             )
 
         st.divider()
-        nav_col1, nav_col2 = st.columns([4, 1])
+        _, nav_col2 = st.columns([4, 1])
         with nav_col2:
-            st.button("Next: EVM Anchoring ➡️", type="primary", use_container_width=True, on_click=go_to_step, args=(1,))
+            st.button("Next: Step 2 ➡️", type="primary", use_container_width=True, on_click=go_to_step, args=(1,))
 
 # ------------------------------------------------------------------------------
 # STEP 2: MODULE 4 — EVM SMART CONTRACT ANCHORING
@@ -715,7 +710,6 @@ elif selected_step == STEP_LABELS[1]:
     st.subheader("Step 2: Anchor Keccak-256 & BLAKE3 Merkle Roots onto Ethereum Smart Contract")
     if "ingested" not in st.session_state:
         st.warning("⬅️ Please complete **Step 1 (Ingestion & Hashing)** first before anchoring on-chain.")
-        st.button("⬅️ Back to Step 1", on_click=go_to_step, args=(0,))
     else:
         ing = st.session_state["ingested"]
         if st.button("Anchor Both Merkle Roots to Blockchain (LogRegistry)", type="primary"):
@@ -796,12 +790,20 @@ elif selected_step == STEP_LABELS[1]:
                     "txHash": b["tx_hash"]
                 })
 
-            st.divider()
-            nav_col1, _, nav_col2 = st.columns([1, 3, 1])
-            with nav_col1:
-                st.button("⬅️ Previous: Step 1", use_container_width=True, on_click=go_to_step, args=(0,))
-            with nav_col2:
-                st.button("Next: Attack Simulation ➡️", type="primary", use_container_width=True, on_click=go_to_step, args=(2,))
+    # Persistent Back & Next Navigation
+    st.divider()
+    nav_col1, _, nav_col2 = st.columns([1, 3, 1])
+    with nav_col1:
+        st.button("⬅️ Back: Step 1", use_container_width=True, on_click=go_to_step, args=(0,))
+    with nav_col2:
+        st.button(
+            "Next: Step 3 ➡️",
+            type="primary",
+            use_container_width=True,
+            disabled=("sealed" not in st.session_state),
+            on_click=go_to_step,
+            args=(2,)
+        )
 
 # ------------------------------------------------------------------------------
 # STEP 3: MODULE 5 — ATTACK SIMULATION & DUAL-HASH SECURITY AUDIT
@@ -810,7 +812,6 @@ elif selected_step == STEP_LABELS[2]:
     st.subheader("Step 3: Live Attack Simulation & Security Audit")
     if "sealed" not in st.session_state:
         st.warning("⬅️ Please complete **Step 2 (EVM Anchoring)** first before running attack simulations.")
-        st.button("⬅️ Back to Step 2", on_click=go_to_step, args=(1,))
     else:
         ing = st.session_state["ingested"]
         s = st.session_state["sealed"]
@@ -928,12 +929,20 @@ elif selected_step == STEP_LABELS[2]:
                     st.error("🚨 TAMPERING DETECTED")
                 st.code(f"On-Chain:  0x{bytes(onchain_b_root).hex()[:24]}...\nCandidate: 0x{cand_b_root.hex()[:24]}...\nLatency:   {b_audit_ms:.2f} ms")
 
-        st.divider()
-        nav_col1, _, nav_col2 = st.columns([1, 3, 1])
-        with nav_col1:
-            st.button("⬅️ Previous: Step 2", use_container_width=True, on_click=go_to_step, args=(1,))
-        with nav_col2:
-            st.button("Next: Inclusion Proof ➡️", type="primary", use_container_width=True, on_click=go_to_step, args=(3,))
+    # Persistent Back & Next Navigation
+    st.divider()
+    nav_col1, _, nav_col2 = st.columns([1, 3, 1])
+    with nav_col1:
+        st.button("⬅️ Back: Step 2", use_container_width=True, on_click=go_to_step, args=(1,))
+    with nav_col2:
+        st.button(
+            "Next: Step 4 ➡️",
+            type="primary",
+            use_container_width=True,
+            disabled=("sealed" not in st.session_state),
+            on_click=go_to_step,
+            args=(3,)
+        )
 
 # ------------------------------------------------------------------------------
 # STEP 4: DUAL O(log N) MERKLE INCLUSION PROOFS
@@ -944,7 +953,6 @@ elif selected_step == STEP_LABELS[3]:
     
     if "sealed" not in st.session_state:
         st.warning("⬅️ Please complete **Step 2 (EVM Anchoring)** first before running inclusion proofs.")
-        st.button("⬅️ Back to Step 2", on_click=go_to_step, args=(1,))
     else:
         ing = st.session_state["ingested"]
         s = st.session_state["sealed"]
@@ -994,9 +1002,10 @@ elif selected_step == STEP_LABELS[3]:
                 with st.expander("View BLAKE3 Audit Path"):
                     st.json([{"step": i+1, "side": side, "hash": "0x" + h} for i, (side, h) in enumerate(b_proof)])
 
-        st.divider()
-        nav_col1, _, nav_col2 = st.columns([1, 3, 1])
-        with nav_col1:
-            st.button("⬅️ Previous: Step 3", use_container_width=True, on_click=go_to_step, args=(2,))
-        with nav_col2:
-            st.button("🔄 Back to Step 1", use_container_width=True, on_click=go_to_step, args=(0,))
+    # Persistent Back Navigation
+    st.divider()
+    nav_col1, _, nav_col2 = st.columns([1, 3, 1])
+    with nav_col1:
+        st.button("⬅️ Back: Step 3", use_container_width=True, on_click=go_to_step, args=(2,))
+    with nav_col2:
+        st.button("🔄 Back to Step 1", use_container_width=True, on_click=go_to_step, args=(0,))
