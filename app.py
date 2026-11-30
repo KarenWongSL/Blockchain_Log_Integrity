@@ -593,8 +593,8 @@ def format_byte_size(num_bytes: int) -> str:
 # ==============================================================================
 # NAVIGATION & SESSION STATE INITIALIZATION
 # ==============================================================================
-if "active_step" not in st.session_state:
-    st.session_state["active_step"] = STEP_LABELS[0]
+if "active_step_idx" not in st.session_state:
+    st.session_state["active_step_idx"] = 0
 
 if "attack_history" not in st.session_state:
     st.session_state["attack_history"] = []
@@ -606,7 +606,71 @@ if "t4_proof_runs" not in st.session_state:
     st.session_state["t4_proof_runs"] = []
 
 def go_to_step(step_index: int):
-    st.session_state["active_step"] = STEP_LABELS[step_index]
+    st.session_state["active_step_idx"] = step_index
+
+def render_browser_tabs():
+    """Render a browser-tab-style navigation bar without radio-button point form."""
+    st.markdown(
+        """
+        <style>
+        div[data-testid="stHorizontalBlock"].browser-tab-row {
+            gap: 4px;
+            border-bottom: 1px solid rgba(128, 128, 128, 0.35);
+            padding-bottom: 0px;
+            margin-bottom: 1rem;
+        }
+        /* Active tab styled like a raised browser tab */
+        div[data-testid="stButton"] > button[kind="primary"].browser-tab-btn,
+        div[data-testid="stHorizontalBlock"] div[data-testid="stButton"] > button[kind="primary"] {
+            border-radius: 10px 10px 0px 0px;
+            border: 1px solid rgba(128, 128, 128, 0.35);
+            border-bottom: 2px solid transparent;
+            border-top: 3px solid #2b7de9;
+            background-color: var(--background-color, #ffffff);
+            color: var(--text-color, #111827);
+            font-weight: 600;
+            padding: 0.55rem 0.65rem;
+            box-shadow: 0 -1px 4px rgba(0, 0, 0, 0.06);
+        }
+        /* Inactive tab styled like a background browser tab */
+        div[data-testid="stHorizontalBlock"] div[data-testid="stButton"] > button[kind="secondary"] {
+            border-radius: 10px 10px 0px 0px;
+            border: 1px solid rgba(128, 128, 128, 0.22);
+            border-bottom: 1px solid rgba(128, 128, 128, 0.35);
+            background-color: rgba(128, 128, 128, 0.10);
+            color: var(--text-color, #4b5563);
+            font-weight: 400;
+            padding: 0.55rem 0.65rem;
+        }
+        div[data-testid="stHorizontalBlock"] div[data-testid="stButton"] > button[kind="secondary"]:hover {
+            background-color: rgba(128, 128, 128, 0.18);
+            border-color: rgba(128, 128, 128, 0.4);
+        }
+        </style>
+        """,
+        unsafe_allow_html=True
+    )
+
+    tab_titles = [
+        "1️⃣ Ingestion & 3 Hashes",
+        "2️⃣ EVM Anchoring",
+        "3️⃣ Attack & Audit",
+        "4️⃣ Inclusion Proof",
+        "5️⃣ Evaluation & Report"
+    ]
+    active_idx = st.session_state["active_step_idx"]
+    cols = st.columns(len(tab_titles), gap="small")
+    for idx, (col, title) in enumerate(zip(cols, tab_titles)):
+        with col:
+            st.button(
+                title,
+                key=f"top_browser_tab_{idx}",
+                type="primary" if idx == active_idx else "secondary",
+                use_container_width=True,
+                on_click=go_to_step,
+                args=(idx,)
+            )
+    st.markdown("<hr style='margin-top: -12px; margin-bottom: 18px; border: none; border-top: 1px solid rgba(128,128,128,0.35);'/>", unsafe_allow_html=True)
 
 # ==============================================================================
 # STREAMLIT UI & INTERACTIVE WORKFLOW
@@ -633,14 +697,8 @@ with st.sidebar:
     st.markdown("### Active Hash Pipelines")
     st.markdown("- **SHA-256:** Centralized SQLite baseline chain\n- **Keccak-256:** 256-bit EVM-native sponge hash\n- **BLAKE3:** 256-bit parallel Merkle-tree hash")
 
-selected_step = st.radio(
-    "Workflow Stage",
-    STEP_LABELS,
-    key="active_step",
-    horizontal=True,
-    label_visibility="collapsed"
-)
-st.divider()
+render_browser_tabs()
+selected_step = STEP_LABELS[st.session_state["active_step_idx"]]
 
 # ------------------------------------------------------------------------------
 # STEP 1: MODULE 1, 2 & 3 — INGESTION, BASELINE, ALL 3 HASHES & DOWNLOADS
@@ -1525,14 +1583,12 @@ elif selected_step == STEP_LABELS[4]:
         # ======================================================================
         st.markdown("## 1️⃣ Security & Tamper-Detection Evaluation")
 
-        # 1A. Cryptographic Uniqueness (Salting Effect)
         raw_messages = [str(r[target_col]) for r in ing["records"]]
         unique_raw_msgs = len(set(raw_messages))
         duplicate_raw_msgs = n_records - unique_raw_msgs
         unique_k_leaves = len({leaf.hex() for leaf in ing["k_leaves"]})
         unique_b_leaves = len({leaf.hex() for leaf in ing["b_leaves"]})
 
-        # 1B. Live Attack Detection Rate (TPR) & False Positive Rate (FPR)
         sha_targeted = [h for h in history if h["data_mode"] in ("Plaintext", "SHA-256 Hash")]
         k_targeted = [h for h in history if h["data_mode"] in ("Plaintext", "Keccak-256 Hash")]
         b_targeted = [h for h in history if h["data_mode"] in ("Plaintext", "BLAKE3 Hash")]
@@ -1553,7 +1609,6 @@ elif selected_step == STEP_LABELS[4]:
         k_tpr = ((k_caught + t4_k_caught) / total_k_attacks * 100.0) if total_k_attacks > 0 else None
         b_tpr = ((b_caught + t4_b_caught) / total_b_attacks * 100.0) if total_b_attacks > 0 else None
 
-        # False positive check on authentic control runs (Step 3 unmodified + Step 4 unmodified)
         t4_clean = [r for r in t4_runs if not r["is_tampered"]]
         sha_controls = len(control_runs)
         k_controls = len(control_runs) + len(t4_clean)
@@ -1563,7 +1618,6 @@ elif selected_step == STEP_LABELS[4]:
         k_fp = sum(1 for c in control_runs if c["keccak_false_positive"]) + sum(1 for r in t4_clean if not r["k_valid"])
         b_fp = sum(1 for c in control_runs if c["blake3_false_positive"]) + sum(1 for r in t4_clean if not r["b_valid"])
 
-        # 1C. Live Smart Contract Access-Control & Write-Once Verification (non-mutating eth_call)
         unauthorized_blocked = False
         duplicate_batch_blocked = False
         try:
@@ -1674,9 +1728,7 @@ elif selected_step == STEP_LABELS[4]:
         b_tput = n_records / max(b_ms / 1000.0, 1e-9)
 
         b_vs_k_speedup = k_ms / max(b_ms, 1e-9)
-        b_vs_sha_speedup = sha_ms / max(b_ms, 1e-9)
 
-        # Average Step 3 full-batch audit latency across all executed runs
         all_t3_runs = history + control_runs
         if all_t3_runs:
             avg_sha_audit_ms = sum(r["sha256_latency_ms"] for r in all_t3_runs) / len(all_t3_runs)
@@ -1687,7 +1739,6 @@ elif selected_step == STEP_LABELS[4]:
             avg_k_audit_ms = None
             avg_b_audit_ms = None
 
-        # Step 4 single-record inclusion proof latency & steps
         expected_tree_steps = math.ceil(math.log2(n_records)) if n_records > 1 else 0
         if t4_runs:
             avg_k_proof_ms = sum(r["k_ms"] for r in t4_runs) / len(t4_runs)
@@ -1766,7 +1817,7 @@ elif selected_step == STEP_LABELS[4]:
         st.markdown("## 3️⃣ Blockchain Cost & On-Chain Storage Efficiency")
 
         raw_csv_bytes = ing["raw_csv_bytes"]
-        onchain_root_bytes = 32  # bytes32 merkleRoot
+        onchain_root_bytes = 32
         srr_pct = (1.0 - (onchain_root_bytes / max(raw_csv_bytes, 1))) * 100.0
         compression_factor = raw_csv_bytes / onchain_root_bytes
 
@@ -1823,7 +1874,6 @@ elif selected_step == STEP_LABELS[4]:
             st.dataframe(cost_table, use_container_width=True, hide_index=True)
 
         with cost_col2:
-            # Show how O(1) batch anchoring amortizes gas cost as batch size N scales
             scale_ns = sorted(set([10, 50, 100, 500, 1000, 2000, n_records]))
             amort_df = pd.DataFrame({
                 "Batch Size (N)": [f"N={x}" for x in scale_ns],
@@ -1879,7 +1929,6 @@ elif selected_step == STEP_LABELS[4]:
         ])
         st.dataframe(summary_table, use_container_width=True, hide_index=True)
 
-        # Dynamic rule-based conclusion tailored to current run numbers
         faster_hash = "BLAKE3" if b_ms <= k_ms else "Keccak-256"
         speed_ratio = (k_ms / max(b_ms, 1e-9)) if b_ms <= k_ms else (b_ms / max(k_ms, 1e-9))
 
@@ -1893,7 +1942,6 @@ elif selected_step == STEP_LABELS[4]:
             f"for high-throughput log ingestion and off-chain auditing, whereas **Keccak-256** remains ideal when smart contracts must verify Merkle proofs directly on-chain via Ethereum's native `keccak256` opcode."
         )
 
-        # Build downloadable Evaluation Report (Markdown, CSV, JSON)
         eval_timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         report_payload = {
             "report_generated_at": eval_timestamp,
