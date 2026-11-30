@@ -363,7 +363,7 @@ with tab1:
 
             with ctrl_col2:
                 typed_input = st.text_input(
-                    f"Or Type Exact Rows (1 – {total_rows:,})",
+                    f"Enter Exact Rows (1 – {total_rows:,})",
                     key="batch_text",
                     on_change=on_text_change
                 )
