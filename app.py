@@ -294,8 +294,15 @@ with tab1:
         st.write("")
         use_sample = st.button("Load Built-in Sample Logs (300 rows)", use_container_width=True)
 
+    # Track dataset source changes to reset batch size defaults cleanly
     if uploaded_file is not None:
-        st.session_state["raw_df"] = pd.read_csv(uploaded_file)
+        file_sig = f"upload:{uploaded_file.name}:{uploaded_file.size}"
+        if st.session_state.get("dataset_sig") != file_sig:
+            st.session_state["raw_df"] = pd.read_csv(uploaded_file)
+            st.session_state["dataset_sig"] = file_sig
+            default_n = min(300, len(st.session_state["raw_df"]))
+            st.session_state["batch_slider"] = default_n
+            st.session_state["batch_text"] = str(default_n)
     elif use_sample:
         sample_data = [
             {"LineId": str(i+1), "Date": "Dec", "Day": "10", "Time": f"06:55:{i%60:02d}",
@@ -304,78 +311,150 @@ with tab1:
             for i in range(300)
         ]
         st.session_state["raw_df"] = pd.DataFrame(sample_data)
+        st.session_state["dataset_sig"] = "sample:300"
+        st.session_state["batch_slider"] = 300
+        st.session_state["batch_text"] = "300"
 
     if "raw_df" in st.session_state:
         raw_df = st.session_state["raw_df"]
-        max_rows = min(len(raw_df), 2000)
-        batch_size = st.slider("Select Batch Size ($N$)", min_value=16, max_value=max_rows, value=min(300, max_rows), step=16)
-        
-        if st.button("Ingest & Compute SHA-256, Keccak-256, and BLAKE3 Hashes", type="primary"):
-            subset_df = raw_df.iloc[:batch_size].copy()
-            sealed_ts = int(time.time())
-            
-            # 1. Module 1: Ingestion & Salt Generation
-            df, records, csv_cols, sql_cols, target_col = ingest_dataframe(subset_df, seed=42)
-            
-            # 2. Module 2: Centralized SHA-256 Baseline
-            t_sha = time.perf_counter()
-            central_conn, central_anchor, sha_entry_hexes = setup_central_baseline(records, csv_cols, sql_cols)
-            sha_ms = (time.perf_counter() - t_sha) * 1000
+        total_rows = len(raw_df)
 
-            # 3. Module 3A: Keccak-256 Leaves & Merkle Tree
-            t_k = time.perf_counter()
-            k_leaves = [hash_record(r, csv_cols, keccak256) for r in records]
-            k_tree = build_merkle_tree(k_leaves, keccak256)
-            k_root = k_tree[-1][0]
-            k_ms = (time.perf_counter() - t_k) * 1000
+        if total_rows == 0:
+            st.error("❌ The uploaded dataset is empty (0 rows). Please upload a valid CSV with at least 1 row.")
+        else:
+            st.caption(f"Loaded dataset contains **{total_rows:,}** total rows (valid ingestion range: **1** to **{total_rows:,}**).")
 
-            # 4. Module 3B: BLAKE3 Leaves & Merkle Tree
-            t_b = time.perf_counter()
-            b_leaves = [hash_record(r, csv_cols, blake3_256) for r in records]
-            b_tree = build_merkle_tree(b_leaves, blake3_256)
-            b_root = b_tree[-1][0]
-            b_ms = (time.perf_counter() - t_b) * 1000
+            # Callbacks to keep slider and typed text box synchronized
+            def on_slider_change():
+                st.session_state["batch_text"] = str(st.session_state["batch_slider"])
 
-            k_meta = {
-                "algorithm": "Keccak-256",
-                "count": len(records),
-                "merkle_root": k_root.hex(),
-                "tree_height": len(k_tree) - 1,
-                "salt_bytes": SALT_BYTES,
-                "computed_at_unix": sealed_ts
-            }
+            def on_text_change():
+                raw_txt = st.session_state["batch_text"].strip()
+                try:
+                    val = int(raw_txt)
+                    if 1 <= val <= total_rows:
+                        st.session_state["batch_slider"] = val
+                except ValueError:
+                    pass
 
-            b_meta = {
-                "algorithm": "BLAKE3",
-                "count": len(records),
-                "merkle_root": b_root.hex(),
-                "tree_height": len(b_tree) - 1,
-                "salt_bytes": SALT_BYTES,
-                "computed_at_unix": sealed_ts
-            }
+            # Ensure initial state keys exist and stay within [1, total_rows]
+            if "batch_slider" not in st.session_state:
+                init_val = min(300, total_rows)
+                st.session_state["batch_slider"] = init_val
+                st.session_state["batch_text"] = str(init_val)
+            else:
+                clamped = max(1, min(int(st.session_state["batch_slider"]), total_rows))
+                st.session_state["batch_slider"] = clamped
 
-            st.session_state["ingested"] = {
-                "df": df,
-                "records": records,
-                "csv_cols": csv_cols,
-                "sql_cols": sql_cols,
-                "target_col": target_col,
-                "batch_size": batch_size,
-                "central_conn": central_conn,
-                "central_anchor": central_anchor,
-                "sha_entry_hexes": sha_entry_hexes,
-                "k_leaves": k_leaves,
-                "k_tree": k_tree,
-                "k_root": k_root,
-                "k_meta": k_meta,
-                "b_leaves": b_leaves,
-                "b_tree": b_tree,
-                "b_root": b_root,
-                "b_meta": b_meta,
-                "timings": {"sha_ms": sha_ms, "k_ms": k_ms, "b_ms": b_ms}
-            }
-            st.session_state.pop("sealed", None)
-            st.success(f"Ingested **{len(records)}** records and computed all 3 cryptographic digests & Merkle roots! Target column: **`{target_col}`**")
+            ctrl_col1, ctrl_col2 = st.columns([3, 1])
+            with ctrl_col1:
+                if total_rows > 1:
+                    st.slider(
+                        f"Select Batch Size ($N$) via Slider (1 – {total_rows:,})",
+                        min_value=1,
+                        max_value=total_rows,
+                        key="batch_slider",
+                        on_change=on_slider_change
+                    )
+                else:
+                    st.info("Dataset has 1 row (`N = 1`).")
+                    st.session_state["batch_slider"] = 1
+                    st.session_state["batch_text"] = "1"
+
+            with ctrl_col2:
+                typed_input = st.text_input(
+                    f"Or Type Exact Rows (1 – {total_rows:,})",
+                    key="batch_text",
+                    on_change=on_text_change
+                )
+
+            # Validate typed input strictly against [1, total_rows]
+            valid_batch_size = None
+            validation_error = None
+            try:
+                parsed_n = int(typed_input.strip())
+                if parsed_n < 1:
+                    validation_error = f"❌ Invalid batch size (`{parsed_n}`): Number of rows must be **at least 1**."
+                elif parsed_n > total_rows:
+                    validation_error = f"❌ Invalid batch size (`{parsed_n:,}`): Exceeds maximum dataset size of **{total_rows:,}** rows."
+                else:
+                    valid_batch_size = parsed_n
+            except ValueError:
+                validation_error = f"❌ Invalid input (`{typed_input}`): Please enter a valid whole number between **1** and **{total_rows:,}**."
+
+            if validation_error:
+                st.error(validation_error)
+
+            if st.button(
+                "Ingest & Compute SHA-256, Keccak-256, and BLAKE3 Hashes",
+                type="primary",
+                disabled=(valid_batch_size is None)
+            ):
+                subset_df = raw_df.iloc[:valid_batch_size].copy()
+                sealed_ts = int(time.time())
+                
+                # 1. Module 1: Ingestion & Salt Generation
+                df, records, csv_cols, sql_cols, target_col = ingest_dataframe(subset_df, seed=42)
+                
+                # 2. Module 2: Centralized SHA-256 Baseline
+                t_sha = time.perf_counter()
+                central_conn, central_anchor, sha_entry_hexes = setup_central_baseline(records, csv_cols, sql_cols)
+                sha_ms = (time.perf_counter() - t_sha) * 1000
+
+                # 3. Module 3A: Keccak-256 Leaves & Merkle Tree
+                t_k = time.perf_counter()
+                k_leaves = [hash_record(r, csv_cols, keccak256) for r in records]
+                k_tree = build_merkle_tree(k_leaves, keccak256)
+                k_root = k_tree[-1][0]
+                k_ms = (time.perf_counter() - t_k) * 1000
+
+                # 4. Module 3B: BLAKE3 Leaves & Merkle Tree
+                t_b = time.perf_counter()
+                b_leaves = [hash_record(r, csv_cols, blake3_256) for r in records]
+                b_tree = build_merkle_tree(b_leaves, blake3_256)
+                b_root = b_tree[-1][0]
+                b_ms = (time.perf_counter() - t_b) * 1000
+
+                k_meta = {
+                    "algorithm": "Keccak-256",
+                    "count": len(records),
+                    "merkle_root": k_root.hex(),
+                    "tree_height": len(k_tree) - 1,
+                    "salt_bytes": SALT_BYTES,
+                    "computed_at_unix": sealed_ts
+                }
+
+                b_meta = {
+                    "algorithm": "BLAKE3",
+                    "count": len(records),
+                    "merkle_root": b_root.hex(),
+                    "tree_height": len(b_tree) - 1,
+                    "salt_bytes": SALT_BYTES,
+                    "computed_at_unix": sealed_ts
+                }
+
+                st.session_state["ingested"] = {
+                    "df": df,
+                    "records": records,
+                    "csv_cols": csv_cols,
+                    "sql_cols": sql_cols,
+                    "target_col": target_col,
+                    "batch_size": valid_batch_size,
+                    "central_conn": central_conn,
+                    "central_anchor": central_anchor,
+                    "sha_entry_hexes": sha_entry_hexes,
+                    "k_leaves": k_leaves,
+                    "k_tree": k_tree,
+                    "k_root": k_root,
+                    "k_meta": k_meta,
+                    "b_leaves": b_leaves,
+                    "b_tree": b_tree,
+                    "b_root": b_root,
+                    "b_meta": b_meta,
+                    "timings": {"sha_ms": sha_ms, "k_ms": k_ms, "b_ms": b_ms}
+                }
+                st.session_state.pop("sealed", None)
+                st.success(f"Ingested **{len(records):,}** of **{total_rows:,}** records and computed all 3 cryptographic digests & Merkle roots! Target column: **`{target_col}`**")
 
     if "ingested" in st.session_state:
         ing = st.session_state["ingested"]
