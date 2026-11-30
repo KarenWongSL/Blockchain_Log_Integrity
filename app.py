@@ -356,6 +356,17 @@ def classify_attack_comprehensive(
 
     return True, False, f"{prefix}Tampering Attack{algo_tag} on Record #{target_idx}"
 
+def parse_forged_digest_bytes(hex_str: str, fallback_hash_fn) -> bytes:
+    """Convert a tampered hex digest string into 32 bytes for Merkle leaf replacement."""
+    clean = hex_str.strip().removeprefix("0x").removeprefix("0X")
+    if not clean:
+        return b"\x00" * 32
+    try:
+        raw = bytes.fromhex(clean)
+        return raw if len(raw) == 32 else fallback_hash_fn(clean.encode("utf-8"))
+    except ValueError:
+        return fallback_hash_fn(clean.encode("utf-8"))
+
 # --- Helper: Build Downloadable Export Payloads (JSON & CSV, Combined & Separate) ---
 def build_export_bundles(ing: dict):
     records = ing["records"]
@@ -1016,10 +1027,10 @@ elif selected_step == STEP_LABELS[2]:
         if "t3_input_box" not in st.session_state:
             st.session_state["t3_input_box"] = get_record_field_value(ing, st.session_state["t3_target_idx"], st.session_state["t3_sample_type"])
 
-        st.markdown("#### 1️⃣ Inspect & Edit Record Payload (Single & Multi-Vector Combination Attack Detection)")
+        st.markdown("#### 1️⃣ Inspect & Edit Record Payload (Targeted & Cross-System Attack Simulation)")
         st.caption(
-            f"Select any row (`0` to `{n_records - 1}`) or click **Get Random Sample**, and choose either **Plaintext** or a specific hash "
-            "(**SHA-256**, **Keccak-256**, **BLAKE3**). Every detected attack is automatically logged to the **Attack Audit History** below."
+            f"Select any row (`0` to `{n_records - 1}`) or click **Get Random Sample**. Editing **Plaintext** compromises all 3 systems; "
+            "editing a specific hash (**SHA-256**, **Keccak-256**, or **BLAKE3**) isolates the attack strictly to that target system while leaving the other two intact."
         )
 
         ctrl_c1, ctrl_c2, ctrl_c3 = st.columns([1.5, 2, 1.5])
@@ -1053,8 +1064,8 @@ elif selected_step == STEP_LABELS[2]:
             original_val = get_record_field_value(ing, target_idx, sample_source_type)
             closest_idx, sim_pct, closest_ref = find_closest_record(user_payload, ing, sample_source_type)
 
-            is_hash_mode = (sample_source_type != "Plaintext") or is_hex_digest(user_payload)
-            hash_algo_label = sample_source_type.replace(" Hash", "") if sample_source_type != "Plaintext" else "Hex Digest"
+            is_hash_mode = (sample_source_type != "Plaintext")
+            hash_algo_label = sample_source_type.replace(" Hash", "") if is_hash_mode else "Plaintext"
 
             is_attack, is_reordering, auto_attack_type = classify_attack_comprehensive(
                 original_val=original_val,
@@ -1067,27 +1078,33 @@ elif selected_step == STEP_LABELS[2]:
                 hash_algo_label=hash_algo_label
             )
 
-            # Build candidate dataset & apply the detected tampering to SQLite + Merkle trees
+            # Determine which specific system(s) are targeted by the attack
+            attack_targets_sha = is_attack and (sample_source_type in ("Plaintext", "SHA-256 Hash"))
+            attack_targets_keccak = is_attack and (sample_source_type in ("Plaintext", "Keccak-256 Hash"))
+            attack_targets_blake3 = is_attack and (sample_source_type in ("Plaintext", "BLAKE3 Hash"))
+
+            # Build candidate dataset & apply tampering ONLY to the targeted system(s)
             records_copy = [dict(r) for r in records]
             sim_conn = sqlite3.connect(":memory:")
             ing["central_conn"].backup(sim_conn)
             sim_anchor = dict(ing["central_anchor"])
-            injected_forged_hash = None
 
             if is_attack:
-                if is_reordering and not is_hash_mode:
-                    records_copy[target_idx], records_copy[closest_idx] = records_copy[closest_idx], records_copy[target_idx]
-                    if sim_pct < 100.0:
+                if sample_source_type == "Plaintext":
+                    if is_reordering:
+                        records_copy[target_idx], records_copy[closest_idx] = records_copy[closest_idx], records_copy[target_idx]
+                        if sim_pct < 100.0:
+                            records_copy[target_idx][target_col] = user_payload
+                        sim_conn.close()
+                        sim_conn, _, _, _ = setup_central_baseline(records_copy, csv_cols, sql_cols)
+                    else:
                         records_copy[target_idx][target_col] = user_payload
-                    sim_conn.close()
-                    sim_conn, _, _, _ = setup_central_baseline(records_copy, csv_cols, sql_cols)
-                elif is_hash_mode:
-                    injected_forged_hash = user_payload.strip().removeprefix("0x").removeprefix("0X")
-                    sim_conn.execute("UPDATE logs SET entry_hash=? WHERE idx=?", (injected_forged_hash, target_idx))
-                    sim_conn.commit()
-                else:
-                    records_copy[target_idx][target_col] = user_payload
-                    sim_conn.execute(f"UPDATE logs SET {target_sql}=? WHERE idx=?", (user_payload, target_idx))
+                        sim_conn.execute(f"UPDATE logs SET {target_sql}=? WHERE idx=?", (user_payload, target_idx))
+                        sim_conn.commit()
+                elif sample_source_type == "SHA-256 Hash":
+                    # Only modify SHA-256 entry_hash in SQLite; leave records_copy untouched for Keccak & BLAKE3
+                    clean_forged = user_payload.strip().removeprefix("0x").removeprefix("0X")
+                    sim_conn.execute("UPDATE logs SET entry_hash=? WHERE idx=?", (clean_forged, target_idx))
                     sim_conn.commit()
 
             # Only trigger the >= 90% similarity alert when an actual attack/tampering occurred
@@ -1101,12 +1118,8 @@ elif selected_step == STEP_LABELS[2]:
             t_k = time.perf_counter()
             onchain_k_root, onchain_k_count, _, _ = contract.functions.getBatch(s["keccak"]["batch_id"]).call()
             cand_k_leaves = [hash_record(r, csv_cols, keccak256) for r in records_copy]
-            if injected_forged_hash is not None and target_idx < len(cand_k_leaves):
-                try:
-                    forged_bytes = bytes.fromhex(injected_forged_hash)
-                    cand_k_leaves[target_idx] = forged_bytes if len(forged_bytes) == 32 else keccak256(injected_forged_hash.encode("utf-8"))
-                except ValueError:
-                    cand_k_leaves[target_idx] = keccak256(injected_forged_hash.encode("utf-8"))
+            if attack_targets_keccak and sample_source_type == "Keccak-256 Hash" and target_idx < len(cand_k_leaves):
+                cand_k_leaves[target_idx] = parse_forged_digest_bytes(user_payload, keccak256)
             cand_k_root = build_merkle_tree(cand_k_leaves, keccak256)[-1][0]
             k_tampered = (cand_k_root != bytes(onchain_k_root)) or (len(records_copy) != onchain_k_count)
             k_audit_ms = (time.perf_counter() - t_k) * 1000
@@ -1115,12 +1128,8 @@ elif selected_step == STEP_LABELS[2]:
             t_b = time.perf_counter()
             onchain_b_root, onchain_b_count, _, _ = contract.functions.getBatch(s["blake3"]["batch_id"]).call()
             cand_b_leaves = [hash_record(r, csv_cols, blake3_256) for r in records_copy]
-            if injected_forged_hash is not None and target_idx < len(cand_b_leaves):
-                try:
-                    forged_bytes = bytes.fromhex(injected_forged_hash)
-                    cand_b_leaves[target_idx] = forged_bytes if len(forged_bytes) == 32 else blake3_256(injected_forged_hash.encode("utf-8"))
-                except ValueError:
-                    cand_b_leaves[target_idx] = blake3_256(injected_forged_hash.encode("utf-8"))
+            if attack_targets_blake3 and sample_source_type == "BLAKE3 Hash" and target_idx < len(cand_b_leaves):
+                cand_b_leaves[target_idx] = parse_forged_digest_bytes(user_payload, blake3_256)
             cand_b_root = build_merkle_tree(cand_b_leaves, blake3_256)[-1][0]
             b_tampered = (cand_b_root != bytes(onchain_b_root)) or (len(records_copy) != onchain_b_count)
             b_audit_ms = (time.perf_counter() - t_b) * 1000
@@ -1137,7 +1146,8 @@ elif selected_step == STEP_LABELS[2]:
                 "sha": {
                     "tampered": res_sha["tampered"],
                     "reasons": res_sha["reasons"],
-                    "t_ms": res_sha["t_ms"]
+                    "t_ms": res_sha["t_ms"],
+                    "orig_ref": ing["sha_entry_hexes"][target_idx]
                 },
                 "keccak": {
                     "tampered": k_tampered,
@@ -1167,9 +1177,9 @@ elif selected_step == STEP_LABELS[2]:
                     "closest_record_idx": closest_idx,
                     "similarity_pct": round(sim_pct, 2),
                     "high_sim_alert": high_similarity_alert,
-                    "baseline_sha256_status": "TAMPERED" if res_sha["tampered"] else "PASSED",
-                    "blockchain1_keccak256_status": "TAMPERED" if k_tampered else "PASSED",
-                    "blockchain2_blake3_status": "TAMPERED" if b_tampered else "PASSED",
+                    "baseline_sha256_status": "TAMPERED" if res_sha["tampered"] else "AUTHENTIC",
+                    "blockchain1_keccak256_status": "TAMPERED" if k_tampered else "AUTHENTIC",
+                    "blockchain2_blake3_status": "TAMPERED" if b_tampered else "AUTHENTIC",
                     "sha256_latency_ms": round(res_sha["t_ms"], 2),
                     "keccak256_latency_ms": round(k_audit_ms, 2),
                     "blake3_latency_ms": round(b_audit_ms, 2),
@@ -1193,20 +1203,26 @@ elif selected_step == STEP_LABELS[2]:
                     st.markdown("#### 🏢 Baseline (SHA-256)")
                     if res["sha"]["tampered"]:
                         st.error("🚨 **INTEGRITY VIOLATION DETECTED**")
+                        if res["high_sim_alert"]:
+                            st.error(f"⚠️ **ALERT: High Similarity Detected ({res['sim_pct']:.2f}% ≥ 90%)!** Tampered input closely mimics Record **#{res['closest_idx']}** ({res['sample_type']}).")
+                        else:
+                            st.info(f"ℹ️ Closest Match: Record **#{res['closest_idx']}** (**{res['sim_pct']:.2f}%** similarity)")
+                        st.markdown(f"- **Attack Type Detected:** `{res['attack_type']}`")
+                        st.markdown(f"- **Similar Record Index:** `#{res['closest_idx']}` (`{res['sim_pct']:.2f}%`)")
                     else:
                         st.success("✅ **AUTHENTIC (No Tampering)**")
+                        st.markdown("- **Attack Type Detected:** `Authentic (No Tampering)`")
+                        st.markdown(f"- **Similar Record Index:** `#{res['target_idx']}` (`100.00%`)")
 
-                    if res["high_sim_alert"]:
-                        st.error(f"⚠️ **ALERT: High Similarity Detected ({res['sim_pct']:.2f}% ≥ 90%)!** Tampered input closely mimics Record **#{res['closest_idx']}** ({res['sample_type']}).")
-                    elif res["is_attack"]:
-                        st.info(f"ℹ️ Closest Match: Record **#{res['closest_idx']}** (**{res['sim_pct']:.2f}%** similarity)")
-
-                    st.markdown(f"- **Attack Type Detected:** `{res['attack_type']}`")
-                    st.markdown(f"- **Similar Record Index:** `#{res['closest_idx']}` (`{res['sim_pct']:.2f}%`)")
                     st.markdown(f"- **Audit Latency:** `{res['sha']['t_ms']:.2f} ms`")
                     if res["sha"]["reasons"]:
                         st.caption(f"SQL/Chain Flags: `{res['sha']['reasons']}`")
-                    st.text_input("Matched Reference Sample", value=res["closest_ref"], disabled=True, key="ref_sha")
+                    st.text_input(
+                        "Matched Reference Sample",
+                        value=res["closest_ref"] if res["sha"]["tampered"] else res["sha"]["orig_ref"],
+                        disabled=True,
+                        key="ref_sha"
+                    )
 
             # --- REGION 2: BLOCKCHAIN-1 (KECCAK-256) ---
             with reg2:
@@ -1214,16 +1230,17 @@ elif selected_step == STEP_LABELS[2]:
                     st.markdown("#### ⛓️ Blockchain-1 (Keccak-256)")
                     if res["keccak"]["tampered"]:
                         st.error("🚨 **ON-CHAIN ROOT MISMATCH**")
+                        if res["high_sim_alert"]:
+                            st.error(f"⚠️ **ALERT: High Similarity Detected ({res['sim_pct']:.2f}% ≥ 90%)!** Tampered input closely mimics Record **#{res['closest_idx']}** ({res['sample_type']}).")
+                        else:
+                            st.info(f"ℹ️ Closest Match: Record **#{res['closest_idx']}** (**{res['sim_pct']:.2f}%** similarity)")
+                        st.markdown(f"- **Attack Type Detected:** `{res['attack_type']}`")
+                        st.markdown(f"- **Similar Record Index:** `#{res['closest_idx']}` (`{res['sim_pct']:.2f}%`)")
                     else:
                         st.success("✅ **AUTHENTIC (Matches On-Chain Root)**")
+                        st.markdown("- **Attack Type Detected:** `Authentic (No Tampering)`")
+                        st.markdown(f"- **Similar Record Index:** `#{res['target_idx']}` (`100.00%`)")
 
-                    if res["high_sim_alert"]:
-                        st.error(f"⚠️ **ALERT: High Similarity Detected ({res['sim_pct']:.2f}% ≥ 90%)!** Tampered input closely mimics Record **#{res['closest_idx']}** ({res['sample_type']}).")
-                    elif res["is_attack"]:
-                        st.info(f"ℹ️ Closest Match: Record **#{res['closest_idx']}** (**{res['sim_pct']:.2f}%** similarity)")
-
-                    st.markdown(f"- **Attack Type Detected:** `{res['attack_type']}`")
-                    st.markdown(f"- **Similar Record Index:** `#{res['closest_idx']}` (`{res['sim_pct']:.2f}%`)")
                     st.markdown(f"- **Audit Latency:** `{res['keccak']['t_ms']:.2f} ms`")
                     st.code(f"On-Chain:  {res['keccak']['onchain_root'][:22]}...\nCandidate: {res['keccak']['cand_root'][:22]}...", language="text")
 
@@ -1233,16 +1250,17 @@ elif selected_step == STEP_LABELS[2]:
                     st.markdown("#### ⚡ Blockchain-2 (BLAKE3)")
                     if res["blake3"]["tampered"]:
                         st.error("🚨 **ON-CHAIN ROOT MISMATCH**")
+                        if res["high_sim_alert"]:
+                            st.error(f"⚠️ **ALERT: High Similarity Detected ({res['sim_pct']:.2f}% ≥ 90%)!** Tampered input closely mimics Record **#{res['closest_idx']}** ({res['sample_type']}).")
+                        else:
+                            st.info(f"ℹ️ Closest Match: Record **#{res['closest_idx']}** (**{res['sim_pct']:.2f}%** similarity)")
+                        st.markdown(f"- **Attack Type Detected:** `{res['attack_type']}`")
+                        st.markdown(f"- **Similar Record Index:** `#{res['closest_idx']}` (`{res['sim_pct']:.2f}%`)")
                     else:
                         st.success("✅ **AUTHENTIC (Matches On-Chain Root)**")
+                        st.markdown("- **Attack Type Detected:** `Authentic (No Tampering)`")
+                        st.markdown(f"- **Similar Record Index:** `#{res['target_idx']}` (`100.00%`)")
 
-                    if res["high_sim_alert"]:
-                        st.error(f"⚠️ **ALERT: High Similarity Detected ({res['sim_pct']:.2f}% ≥ 90%)!** Tampered input closely mimics Record **#{res['closest_idx']}** ({res['sample_type']}).")
-                    elif res["is_attack"]:
-                        st.info(f"ℹ️ Closest Match: Record **#{res['closest_idx']}** (**{res['sim_pct']:.2f}%** similarity)")
-
-                    st.markdown(f"- **Attack Type Detected:** `{res['attack_type']}`")
-                    st.markdown(f"- **Similar Record Index:** `#{res['closest_idx']}` (`{res['sim_pct']:.2f}%`)")
                     st.markdown(f"- **Audit Latency:** `{res['blake3']['t_ms']:.2f} ms`")
                     st.code(f"On-Chain:  {res['blake3']['onchain_root'][:22]}...\nCandidate: {res['blake3']['cand_root'][:22]}...", language="text")
 
@@ -1274,14 +1292,13 @@ elif selected_step == STEP_LABELS[2]:
                     "Detected Attack Type": item["attack_type_detected"],
                     "Closest Match": f"#{item['closest_record_idx']} ({item['similarity_pct']:.2f}%)",
                     "≥90% Alert": "🚨 YES" if item["high_sim_alert"] else "—",
-                    "SHA-256": f"🚨 {item['baseline_sha256_status']}" if item["baseline_sha256_status"] == "TAMPERED" else "✅ PASSED",
-                    "Keccak-256": f"🚨 {item['blockchain1_keccak256_status']}" if item["blockchain1_keccak256_status"] == "TAMPERED" else "✅ PASSED",
-                    "BLAKE3": f"🚨 {item['blockchain2_blake3_status']}" if item["blockchain2_blake3_status"] == "TAMPERED" else "✅ PASSED"
+                    "SHA-256": f"🚨 {item['baseline_sha256_status']}" if item["baseline_sha256_status"] == "TAMPERED" else "✅ AUTHENTIC",
+                    "Keccak-256": f"🚨 {item['blockchain1_keccak256_status']}" if item["blockchain1_keccak256_status"] == "TAMPERED" else "✅ AUTHENTIC",
+                    "BLAKE3": f"🚨 {item['blockchain2_blake3_status']}" if item["blockchain2_blake3_status"] == "TAMPERED" else "✅ AUTHENTIC"
                 })
 
             st.dataframe(pd.DataFrame(history_table_rows), use_container_width=True, hide_index=True)
 
-            # Inspect individual historical event payloads
             with st.expander("🔍 Inspect Historical Attack Payloads (Original vs. Tampered)", expanded=False):
                 event_options = [
                     f"#{item['attack_id']} | {item['timestamp']} | Row #{item['target_record_idx']} | {item['attack_type_detected']}"
@@ -1299,7 +1316,6 @@ elif selected_step == STEP_LABELS[2]:
                     st.markdown(f"**Tampered Submitted Payload (`{selected_event['similarity_pct']:.2f}%` similarity)**")
                     st.code(selected_event["tampered_payload"], language="text")
 
-            # Export & Clear History buttons
             hist_df = pd.DataFrame(history)
             exp_c1, exp_c2, exp_c3 = st.columns([1.5, 1.5, 1])
             with exp_c1:
