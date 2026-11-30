@@ -1,6 +1,6 @@
 import streamlit as st
 import pandas as pd
-import json, time, random, sqlite3, hashlib
+import json, time, random, sqlite3, hashlib, re
 from difflib import SequenceMatcher
 from collections import Counter
 from Crypto.Hash import keccak
@@ -203,7 +203,7 @@ def verify_merkle_proof(leaf_hash, proof, trusted_root: bytes, hash_fn) -> bool:
         current = hash_fn(sibling + current) if side == "left" else hash_fn(current + sibling)
     return current == trusted_root
 
-# --- Helper: Similarity & Attack Analyzer for Tab 3 ---
+# --- Helper: Similarity & Automatic Attack Classification for Tab 3 ---
 def compute_string_similarity(a: str, b: str) -> float:
     if not a and not b:
         return 100.0
@@ -211,13 +211,30 @@ def compute_string_similarity(a: str, b: str) -> float:
         return 0.0
     return SequenceMatcher(None, a, b).ratio() * 100.0
 
+def is_hex_digest(val: str) -> bool:
+    clean = val.strip().removeprefix("0x").removeprefix("0X")
+    return bool(re.fullmatch(r"[0-9a-fA-F]{64}", clean))
+
+def get_record_field_value(ing: dict, idx: int, data_type: str) -> str:
+    n_records = len(ing["records"])
+    if idx < 0 or idx >= n_records:
+        return ""
+    if data_type == "Plaintext":
+        return str(ing["records"][idx][ing["target_col"]])
+    elif data_type == "SHA-256 Hash":
+        return ing["sha_entry_hexes"][idx]
+    elif data_type == "Keccak-256 Hash":
+        return ing["k_leaves"][idx].hex()
+    else:  # BLAKE3 Hash
+        return ing["b_leaves"][idx].hex()
+
 def find_closest_record(query_str: str, ing: dict, mode: str):
-    """Find the most similar record in the ingested dataset by plaintext or specific hash."""
+    """Find the most similar record in the ingested dataset by plaintext or hash."""
     best_idx = 0
     best_score = -1.0
     best_ref = ""
     target_col = ing["target_col"]
-    clean_q = query_str.strip().removeprefix("0x")
+    clean_q = query_str.strip().removeprefix("0x").removeprefix("0X")
 
     for idx, r in enumerate(ing["records"]):
         if mode == "Plaintext":
@@ -667,6 +684,7 @@ if selected_step == STEP_LABELS[0]:
                 st.session_state["ingested"] = ing_payload
                 st.session_state.pop("sealed", None)
                 st.session_state.pop("t3_audit_result", None)
+                st.session_state.pop("t3_input_box", None)
                 st.success(f"Ingested **{len(records):,}** of **{total_rows:,}** records and computed all 3 cryptographic digests & Merkle roots! Target column: **`{target_col}`**")
 
     if "ingested" in st.session_state:
@@ -859,7 +877,7 @@ elif selected_step == STEP_LABELS[1]:
         )
 
 # ------------------------------------------------------------------------------
-# STEP 3: INTERACTIVE TAMPERING SANDBOX & 3-SYSTEM SIMILARITY/INTEGRITY AUDIT
+# STEP 3: INTERACTIVE TAMPERING SANDBOX & AUTOMATIC 3-SYSTEM DETECTION AUDIT
 # ------------------------------------------------------------------------------
 elif selected_step == STEP_LABELS[2]:
     st.subheader("Step 3: Interactive Attack Simulation, Similarity & Integrity Audit")
@@ -875,154 +893,156 @@ elif selected_step == STEP_LABELS[2]:
         target_sql = sql_cols[csv_cols.index(target_col)]
         n_records = len(records)
 
-        # Initialize default sandbox state
-        if "t3_input_box" not in st.session_state:
-            st.session_state["t3_input_box"] = str(records[0][target_col])
-            st.session_state["t3_sample_idx"] = 0
+        # Two-way synchronization callbacks between Target Record Index, Data Type, and Text Area
+        def sync_payload_from_controls():
+            idx = int(st.session_state["t3_target_idx"])
+            dtype = st.session_state["t3_sample_type"]
+            if 0 <= idx < n_records:
+                st.session_state["t3_input_box"] = get_record_field_value(ing, idx, dtype)
+            else:
+                # Index == n_records represents a new row slot for Insertion
+                st.session_state["t3_input_box"] = ""
+
+        def pick_random_sample():
+            rand_idx = random.randint(0, n_records - 1)
+            st.session_state["t3_target_idx"] = rand_idx
+            dtype = st.session_state["t3_sample_type"]
+            st.session_state["t3_input_box"] = get_record_field_value(ing, rand_idx, dtype)
+
+        # Initialize default sandbox state safely
+        if "t3_target_idx" not in st.session_state or st.session_state["t3_target_idx"] > n_records:
+            st.session_state["t3_target_idx"] = 0
+        if "t3_sample_type" not in st.session_state:
             st.session_state["t3_sample_type"] = "Plaintext"
+        if "t3_input_box" not in st.session_state:
+            st.session_state["t3_input_box"] = get_record_field_value(ing, st.session_state["t3_target_idx"], st.session_state["t3_sample_type"])
 
-        st.markdown("#### 1️⃣ Configure & Inject Tampering Payload")
-        cfg_c1, cfg_c2, cfg_c3 = st.columns([2, 2, 1.5])
-        with cfg_c1:
-            attack_op = st.selectbox(
-                "Select Attack / Change Operation",
-                [
-                    "Modification (Edit Existing Record)",
-                    "Insertion (Inject New Record)",
-                    "Deletion (Remove Target Record)",
-                    "Reordering (Swap Two Records)",
-                    "Hash Injection / Forgery (Tamper Digest)"
-                ],
-                key="t3_attack_op"
-            )
-        with cfg_c2:
-            sample_source_type = st.selectbox(
-                "Random Sample Data Type",
-                ["Plaintext", "SHA-256 Hash", "Keccak-256 Hash", "BLAKE3 Hash"],
-                key="t3_sample_type"
-            )
-        with cfg_c3:
-            st.write("")
-            st.write("")
-            if st.button("🎲 Get Random Sample", use_container_width=True):
-                rand_idx = random.randint(0, n_records - 1)
-                st.session_state["t3_sample_idx"] = rand_idx
-                if sample_source_type == "Plaintext":
-                    st.session_state["t3_input_box"] = str(records[rand_idx][target_col])
-                elif sample_source_type == "SHA-256 Hash":
-                    st.session_state["t3_input_box"] = ing["sha_entry_hexes"][rand_idx]
-                elif sample_source_type == "Keccak-256 Hash":
-                    st.session_state["t3_input_box"] = ing["k_leaves"][rand_idx].hex()
-                else:
-                    st.session_state["t3_input_box"] = ing["b_leaves"][rand_idx].hex()
+        st.markdown("#### 1️⃣ Inspect, Modify, Insert, Delete, or Reorder Record Payload")
+        st.caption(
+            f"Select any row index (`0` to `{n_records - 1}` for existing records, or `{n_records}` to insert a new record). "
+            "Changing the index or data type automatically loads that record's content below. Edit the text, clear it to simulate deletion, "
+            "or paste content from another row to test reordering — the system will automatically detect the attack type."
+        )
 
-        # Index controls depending on selected operation
-        idx_c1, idx_c2 = st.columns(2)
-        with idx_c1:
+        ctrl_c1, ctrl_c2, ctrl_c3 = st.columns([1.5, 2, 1.5])
+        with ctrl_c1:
             target_idx = st.number_input(
-                "Target Record Index",
+                f"Target Record Index (0–{n_records})",
                 min_value=0,
-                max_value=max(0, n_records - 1),
-                value=min(st.session_state.get("t3_sample_idx", 0), max(0, n_records - 1)),
-                key="t3_target_idx"
+                max_value=n_records,
+                key="t3_target_idx",
+                on_change=sync_payload_from_controls
             )
-        with idx_c2:
-            swap_idx = st.number_input(
-                "Second Record Index (for Reordering Swap)",
-                min_value=0,
-                max_value=max(0, n_records - 1),
-                value=min(1, max(0, n_records - 1)),
-                disabled=("Reordering" not in attack_op),
-                key="t3_swap_idx"
+        with ctrl_c2:
+            sample_source_type = st.selectbox(
+                "Sample Data Type",
+                ["Plaintext", "SHA-256 Hash", "Keccak-256 Hash", "BLAKE3 Hash"],
+                key="t3_sample_type",
+                on_change=sync_payload_from_controls
             )
+        with ctrl_c3:
+            st.write("")
+            st.write("")
+            st.button("🎲 Get Random Sample", use_container_width=True, on_click=pick_random_sample)
 
         user_payload = st.text_area(
-            f"Input Text / Hash Payload (Edit below to simulate Modification, Insertion, or Hash Forgery — Target Field: `{target_col}`)",
+            f"Input Text / Hash Payload (Target Field: `{target_col}` — Row #{target_idx})",
             key="t3_input_box",
             height=100
         )
 
         if st.button("🚀 Submit Changes & Run 3-System Detection Audit", type="primary"):
-            # 1. Similarity Analysis against uploaded/ingested dataset
+            cleaned_input = user_payload.strip()
+            original_val = get_record_field_value(ing, target_idx, sample_source_type) if target_idx < n_records else ""
             closest_idx, sim_pct, closest_ref = find_closest_record(user_payload, ing, sample_source_type)
             high_similarity_alert = sim_pct >= 90.0
 
-            # 2. Construct tampered candidate dataset & SQLite DB state
+            # Build candidate dataset & automatically infer attack type from user's action
             records_copy = [dict(r) for r in records]
             sim_conn = sqlite3.connect(":memory:")
             ing["central_conn"].backup(sim_conn)
             sim_anchor = dict(ing["central_anchor"])
 
-            detected_attack_label = attack_op.split(" (")[0]
             injected_forged_hash = None
+            auto_attack_type = "Authentic (No Change)"
 
-            if "Modification" in attack_op:
-                records_copy[target_idx][target_col] = user_payload
-                sim_conn.execute(f"UPDATE logs SET {target_sql}=? WHERE idx=?", (user_payload, target_idx))
-                sim_conn.commit()
+            # Case 1: Insertion (index == n_records, appending a new row)
+            if target_idx == n_records:
+                if not cleaned_input:
+                    auto_attack_type = "No-Op (Empty Insertion Ignored)"
+                else:
+                    auto_attack_type = "Insertion (New Record Injected)"
+                    new_rec = dict(records_copy[-1])
+                    new_rec["record_index"] = n_records
+                    new_rec[target_col] = user_payload
+                    records_copy.append(new_rec)
+                    sim_conn.close()
+                    sim_conn, _, _, _ = setup_central_baseline(records_copy, csv_cols, sql_cols)
 
-            elif "Insertion" in attack_op:
-                new_rec = dict(records_copy[target_idx])
-                new_rec["record_index"] = len(records_copy)
-                new_rec[target_col] = user_payload
-                records_copy.insert(target_idx, new_rec)
-                # Rebuild SQLite rows with the inserted record while keeping original anchor
-                sim_conn.close()
-                sim_conn, _, _, _ = setup_central_baseline(records_copy, csv_cols, sql_cols)
-
-            elif "Deletion" in attack_op:
+            # Case 2: Deletion (existing row cleared to empty string)
+            elif cleaned_input == "":
+                auto_attack_type = f"Deletion (Record #{target_idx} Removed)"
                 if len(records_copy) > 1:
                     del records_copy[target_idx]
                     sim_conn.execute("DELETE FROM logs WHERE idx=?", (target_idx,))
                     sim_conn.commit()
-                else:
-                    st.warning("Dataset only has 1 record; cannot delete the last remaining row.")
 
-            elif "Reordering" in attack_op:
-                if target_idx != swap_idx:
-                    records_copy[target_idx], records_copy[swap_idx] = records_copy[swap_idx], records_copy[target_idx]
+            # Case 3: No change made to the selected record
+            elif cleaned_input == original_val.strip():
+                auto_attack_type = "Authentic (No Tampering)"
+
+            # Case 4: User pasted/moved exact content or hash from another record index -> Reordering / Swap
+            elif sim_pct == 100.0 and closest_idx != target_idx:
+                auto_attack_type = f"Reordering / Displacement (Record #{closest_idx} moved to #{target_idx})"
+                if sample_source_type == "Plaintext":
+                    records_copy[target_idx], records_copy[closest_idx] = records_copy[closest_idx], records_copy[target_idx]
                     sim_conn.close()
                     sim_conn, _, _, _ = setup_central_baseline(records_copy, csv_cols, sql_cols)
                 else:
-                    detected_attack_label = "No-Op (Same Index Selected)"
+                    injected_forged_hash = cleaned_input.removeprefix("0x").removeprefix("0X")
+                    sim_conn.execute("UPDATE logs SET entry_hash=? WHERE idx=?", (injected_forged_hash, target_idx))
+                    sim_conn.commit()
 
-            elif "Hash Injection" in attack_op:
-                injected_forged_hash = user_payload.strip().removeprefix("0x")
+            # Case 5: User edited or injected a 64-char hex digest -> Hash Forgery
+            elif sample_source_type != "Plaintext" or is_hex_digest(cleaned_input):
+                auto_attack_type = f"Hash Forgery / Digest Tampering (Record #{target_idx})"
+                injected_forged_hash = cleaned_input.removeprefix("0x").removeprefix("0X")
                 sim_conn.execute("UPDATE logs SET entry_hash=? WHERE idx=?", (injected_forged_hash, target_idx))
                 sim_conn.commit()
 
-            # 3. Audit System 1: Centralized Baseline (SHA-256)
+            # Case 6: User edited plaintext content -> Modification
+            else:
+                auto_attack_type = f"Modification (Record #{target_idx} Altered)"
+                records_copy[target_idx][target_col] = user_payload
+                sim_conn.execute(f"UPDATE logs SET {target_sql}=? WHERE idx=?", (user_payload, target_idx))
+                sim_conn.commit()
+
+            # Audit System 1: Centralized Baseline (SHA-256)
             res_sha = verify_central(sim_conn, sim_anchor, csv_cols, sql_cols, mode="anchored")
             sim_conn.close()
 
-            # 4. Audit System 2: Blockchain-1 (Keccak-256)
+            # Audit System 2: Blockchain-1 (Keccak-256)
             t_k = time.perf_counter()
             onchain_k_root, onchain_k_count, _, _ = contract.functions.getBatch(s["keccak"]["batch_id"]).call()
             cand_k_leaves = [hash_record(r, csv_cols, keccak256) for r in records_copy]
-            if injected_forged_hash is not None:
+            if injected_forged_hash is not None and target_idx < len(cand_k_leaves):
                 try:
                     forged_bytes = bytes.fromhex(injected_forged_hash)
-                    if len(forged_bytes) == 32:
-                        cand_k_leaves[target_idx] = forged_bytes
-                    else:
-                        cand_k_leaves[target_idx] = keccak256(injected_forged_hash.encode("utf-8"))
+                    cand_k_leaves[target_idx] = forged_bytes if len(forged_bytes) == 32 else keccak256(injected_forged_hash.encode("utf-8"))
                 except ValueError:
                     cand_k_leaves[target_idx] = keccak256(injected_forged_hash.encode("utf-8"))
             cand_k_root = build_merkle_tree(cand_k_leaves, keccak256)[-1][0]
             k_tampered = (cand_k_root != bytes(onchain_k_root)) or (len(records_copy) != onchain_k_count)
             k_audit_ms = (time.perf_counter() - t_k) * 1000
 
-            # 5. Audit System 3: Blockchain-2 (BLAKE3)
+            # Audit System 3: Blockchain-2 (BLAKE3)
             t_b = time.perf_counter()
             onchain_b_root, onchain_b_count, _, _ = contract.functions.getBatch(s["blake3"]["batch_id"]).call()
             cand_b_leaves = [hash_record(r, csv_cols, blake3_256) for r in records_copy]
-            if injected_forged_hash is not None:
+            if injected_forged_hash is not None and target_idx < len(cand_b_leaves):
                 try:
                     forged_bytes = bytes.fromhex(injected_forged_hash)
-                    if len(forged_bytes) == 32:
-                        cand_b_leaves[target_idx] = forged_bytes
-                    else:
-                        cand_b_leaves[target_idx] = blake3_256(injected_forged_hash.encode("utf-8"))
+                    cand_b_leaves[target_idx] = forged_bytes if len(forged_bytes) == 32 else blake3_256(injected_forged_hash.encode("utf-8"))
                 except ValueError:
                     cand_b_leaves[target_idx] = blake3_256(injected_forged_hash.encode("utf-8"))
             cand_b_root = build_merkle_tree(cand_b_leaves, blake3_256)[-1][0]
@@ -1030,9 +1050,8 @@ elif selected_step == STEP_LABELS[2]:
             b_audit_ms = (time.perf_counter() - t_b) * 1000
 
             st.session_state["t3_audit_result"] = {
-                "attack_type": detected_attack_label,
+                "attack_type": auto_attack_type,
                 "target_idx": target_idx,
-                "swap_idx": swap_idx,
                 "sample_type": sample_source_type,
                 "closest_idx": closest_idx,
                 "sim_pct": sim_pct,
@@ -1072,7 +1091,7 @@ elif selected_step == STEP_LABELS[2]:
                 with st.container(border=True):
                     st.markdown("#### 🏢 Baseline (SHA-256)")
                     if res["sha"]["tampered"]:
-                        st.error(f"🚨 **INTEGRITY VIOLATION DETECTED**")
+                        st.error("🚨 **INTEGRITY VIOLATION DETECTED**")
                     else:
                         st.success("✅ **AUTHENTIC (No Tampering)**")
 
@@ -1093,7 +1112,7 @@ elif selected_step == STEP_LABELS[2]:
                 with st.container(border=True):
                     st.markdown("#### ⛓️ Blockchain-1 (Keccak-256)")
                     if res["keccak"]["tampered"]:
-                        st.error(f"🚨 **ON-CHAIN ROOT MISMATCH**")
+                        st.error("🚨 **ON-CHAIN ROOT MISMATCH**")
                     else:
                         st.success("✅ **AUTHENTIC (Matches On-Chain Root)**")
 
@@ -1112,7 +1131,7 @@ elif selected_step == STEP_LABELS[2]:
                 with st.container(border=True):
                     st.markdown("#### ⚡ Blockchain-2 (BLAKE3)")
                     if res["blake3"]["tampered"]:
-                        st.error(f"🚨 **ON-CHAIN ROOT MISMATCH**")
+                        st.error("🚨 **ON-CHAIN ROOT MISMATCH**")
                     else:
                         st.success("✅ **AUTHENTIC (Matches On-Chain Root)**")
 
