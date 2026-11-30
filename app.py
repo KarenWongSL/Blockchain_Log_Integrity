@@ -239,7 +239,7 @@ def find_closest_record(query_str: str, ing: dict, mode: str):
     for idx, r in enumerate(ing["records"]):
         if mode == "Plaintext":
             ref_val = str(r[target_col])
-            score = compute_string_similarity(query_str.strip(), ref_val)
+            score = compute_string_similarity(query_str, ref_val)
         elif mode == "SHA-256 Hash":
             ref_val = ing["sha_entry_hexes"][idx]
             score = compute_string_similarity(clean_q.lower(), ref_val.lower())
@@ -897,11 +897,7 @@ elif selected_step == STEP_LABELS[2]:
         def sync_payload_from_controls():
             idx = int(st.session_state["t3_target_idx"])
             dtype = st.session_state["t3_sample_type"]
-            if 0 <= idx < n_records:
-                st.session_state["t3_input_box"] = get_record_field_value(ing, idx, dtype)
-            else:
-                # Index == n_records represents a new row slot for Insertion
-                st.session_state["t3_input_box"] = ""
+            st.session_state["t3_input_box"] = get_record_field_value(ing, idx, dtype)
 
         def pick_random_sample():
             rand_idx = random.randint(0, n_records - 1)
@@ -910,26 +906,26 @@ elif selected_step == STEP_LABELS[2]:
             st.session_state["t3_input_box"] = get_record_field_value(ing, rand_idx, dtype)
 
         # Initialize default sandbox state safely
-        if "t3_target_idx" not in st.session_state or st.session_state["t3_target_idx"] > n_records:
+        if "t3_target_idx" not in st.session_state or st.session_state["t3_target_idx"] >= n_records:
             st.session_state["t3_target_idx"] = 0
         if "t3_sample_type" not in st.session_state:
             st.session_state["t3_sample_type"] = "Plaintext"
         if "t3_input_box" not in st.session_state:
             st.session_state["t3_input_box"] = get_record_field_value(ing, st.session_state["t3_target_idx"], st.session_state["t3_sample_type"])
 
-        st.markdown("#### 1️⃣ Inspect, Modify, Insert, Delete, or Reorder Record Payload")
+        st.markdown("#### 1️⃣ Inspect & Edit Record Payload (Automatic Attack Classification)")
         st.caption(
-            f"Select any row index (`0` to `{n_records - 1}` for existing records, or `{n_records}` to insert a new record). "
-            "Changing the index or data type automatically loads that record's content below. Edit the text, clear it to simulate deletion, "
-            "or paste content from another row to test reordering — the system will automatically detect the attack type."
+            f"Select any row (`0` to `{n_records - 1}`) or click **Get Random Sample**, and choose either **Plaintext** or a specific hash "
+            "(**SHA-256**, **Keccak-256**, **BLAKE3**). Adding characters classifies as **Insertion**, removing characters as **Deletion**, "
+            "and changing characters while keeping the exact same length as **Modification**."
         )
 
         ctrl_c1, ctrl_c2, ctrl_c3 = st.columns([1.5, 2, 1.5])
         with ctrl_c1:
             target_idx = st.number_input(
-                f"Target Record Index (0–{n_records})",
+                f"Target Record Index (0–{n_records - 1})",
                 min_value=0,
-                max_value=n_records,
+                max_value=n_records - 1,
                 key="t3_target_idx",
                 on_change=sync_payload_from_controls
             )
@@ -946,76 +942,82 @@ elif selected_step == STEP_LABELS[2]:
             st.button("🎲 Get Random Sample", use_container_width=True, on_click=pick_random_sample)
 
         user_payload = st.text_area(
-            f"Input Text / Hash Payload (Target Field: `{target_col}` — Row #{target_idx})",
+            f"Input Text / Hash Payload (Target Field: `{target_col}` — Mode: `{sample_source_type}` — Row #{target_idx})",
             key="t3_input_box",
             height=100
         )
 
         if st.button("🚀 Submit Changes & Run 3-System Detection Audit", type="primary"):
-            cleaned_input = user_payload.strip()
-            original_val = get_record_field_value(ing, target_idx, sample_source_type) if target_idx < n_records else ""
+            original_val = get_record_field_value(ing, target_idx, sample_source_type)
             closest_idx, sim_pct, closest_ref = find_closest_record(user_payload, ing, sample_source_type)
-            high_similarity_alert = sim_pct >= 90.0
 
-            # Build candidate dataset & automatically infer attack type from user's action
+            # Build candidate dataset & automatically classify the attack
             records_copy = [dict(r) for r in records]
             sim_conn = sqlite3.connect(":memory:")
             ing["central_conn"].backup(sim_conn)
             sim_anchor = dict(ing["central_anchor"])
 
             injected_forged_hash = None
-            auto_attack_type = "Authentic (No Change)"
+            is_attack = False
+            auto_attack_type = "Authentic (No Tampering)"
 
-            # Case 1: Insertion (index == n_records, appending a new row)
-            if target_idx == n_records:
-                if not cleaned_input:
-                    auto_attack_type = "No-Op (Empty Insertion Ignored)"
-                else:
-                    auto_attack_type = "Insertion (New Record Injected)"
-                    new_rec = dict(records_copy[-1])
-                    new_rec["record_index"] = n_records
-                    new_rec[target_col] = user_payload
-                    records_copy.append(new_rec)
-                    sim_conn.close()
-                    sim_conn, _, _, _ = setup_central_baseline(records_copy, csv_cols, sql_cols)
+            is_hash_mode = (sample_source_type != "Plaintext") or is_hex_digest(user_payload)
+            hash_algo_label = sample_source_type.replace(" Hash", "") if sample_source_type != "Plaintext" else "Hex Digest"
 
-            # Case 2: Deletion (existing row cleared to empty string)
-            elif cleaned_input == "":
-                auto_attack_type = f"Deletion (Record #{target_idx} Removed)"
-                if len(records_copy) > 1:
-                    del records_copy[target_idx]
-                    sim_conn.execute("DELETE FROM logs WHERE idx=?", (target_idx,))
-                    sim_conn.commit()
-
-            # Case 3: No change made to the selected record
-            elif cleaned_input == original_val.strip():
+            # Case 1: Exact match with the original record -> Authentic (No Attack)
+            if user_payload == original_val:
+                is_attack = False
                 auto_attack_type = "Authentic (No Tampering)"
 
-            # Case 4: User pasted/moved exact content or hash from another record index -> Reordering / Swap
+            # Case 2: Exact match with a DIFFERENT record index -> Reordering / Swap
             elif sim_pct == 100.0 and closest_idx != target_idx:
-                auto_attack_type = f"Reordering / Displacement (Record #{closest_idx} moved to #{target_idx})"
-                if sample_source_type == "Plaintext":
+                is_attack = True
+                if is_hash_mode:
+                    auto_attack_type = f"Hash Reordering Attack [{hash_algo_label}] (Record #{closest_idx} digest swapped into #{target_idx})"
+                    injected_forged_hash = user_payload.strip().removeprefix("0x").removeprefix("0X")
+                    sim_conn.execute("UPDATE logs SET entry_hash=? WHERE idx=?", (injected_forged_hash, target_idx))
+                    sim_conn.commit()
+                else:
+                    auto_attack_type = f"Reordering Attack (Record #{closest_idx} swapped into #{target_idx})"
                     records_copy[target_idx], records_copy[closest_idx] = records_copy[closest_idx], records_copy[target_idx]
                     sim_conn.close()
                     sim_conn, _, _, _ = setup_central_baseline(records_copy, csv_cols, sql_cols)
-                else:
-                    injected_forged_hash = cleaned_input.removeprefix("0x").removeprefix("0X")
-                    sim_conn.execute("UPDATE logs SET entry_hash=? WHERE idx=?", (injected_forged_hash, target_idx))
-                    sim_conn.commit()
 
-            # Case 5: User edited or injected a 64-char hex digest -> Hash Forgery
-            elif sample_source_type != "Plaintext" or is_hex_digest(cleaned_input):
-                auto_attack_type = f"Hash Forgery / Digest Tampering (Record #{target_idx})"
-                injected_forged_hash = cleaned_input.removeprefix("0x").removeprefix("0X")
+            # Case 3: Hash Digest Editing -> Classified specifically into Insertion, Deletion, or Modification
+            elif is_hash_mode:
+                is_attack = True
+                orig_len = len(original_val)
+                new_len = len(user_payload)
+                if new_len > orig_len:
+                    auto_attack_type = f"Hash Insertion Attack [{hash_algo_label}] (+{new_len - orig_len} hex char(s) added in Record #{target_idx})"
+                elif new_len < orig_len:
+                    auto_attack_type = f"Hash Deletion Attack [{hash_algo_label}] (-{orig_len - new_len} hex char(s) removed in Record #{target_idx})"
+                else:
+                    auto_attack_type = f"Hash Modification Attack [{hash_algo_label}] (hex char(s) altered, length unchanged at {new_len} chars in Record #{target_idx})"
+
+                injected_forged_hash = user_payload.strip().removeprefix("0x").removeprefix("0X")
                 sim_conn.execute("UPDATE logs SET entry_hash=? WHERE idx=?", (injected_forged_hash, target_idx))
                 sim_conn.commit()
 
-            # Case 6: User edited plaintext content -> Modification
+            # Case 4: Character-level Plaintext Tampering inside the row
             else:
-                auto_attack_type = f"Modification (Record #{target_idx} Altered)"
+                is_attack = True
+                orig_len = len(original_val)
+                new_len = len(user_payload)
+
+                if new_len > orig_len:
+                    auto_attack_type = f"Insertion Attack (+{new_len - orig_len} char(s) added in Record #{target_idx})"
+                elif new_len < orig_len:
+                    auto_attack_type = f"Deletion Attack (-{orig_len - new_len} char(s) removed in Record #{target_idx})"
+                else:
+                    auto_attack_type = f"Modification Attack (character(s) altered, length unchanged at {new_len} chars in Record #{target_idx})"
+
                 records_copy[target_idx][target_col] = user_payload
                 sim_conn.execute(f"UPDATE logs SET {target_sql}=? WHERE idx=?", (user_payload, target_idx))
                 sim_conn.commit()
+
+            # Only trigger the >= 90% similarity alert when an actual attack/tampering occurred
+            high_similarity_alert = is_attack and (sim_pct >= 90.0)
 
             # Audit System 1: Centralized Baseline (SHA-256)
             res_sha = verify_central(sim_conn, sim_anchor, csv_cols, sql_cols, mode="anchored")
@@ -1050,6 +1052,7 @@ elif selected_step == STEP_LABELS[2]:
             b_audit_ms = (time.perf_counter() - t_b) * 1000
 
             st.session_state["t3_audit_result"] = {
+                "is_attack": is_attack,
                 "attack_type": auto_attack_type,
                 "target_idx": target_idx,
                 "sample_type": sample_source_type,
@@ -1096,8 +1099,8 @@ elif selected_step == STEP_LABELS[2]:
                         st.success("✅ **AUTHENTIC (No Tampering)**")
 
                     if res["high_sim_alert"]:
-                        st.error(f"⚠️ **ALERT: High Similarity Detected ({res['sim_pct']:.2f}% ≥ 90%)!** Input closely mimics Record **#{res['closest_idx']}** ({res['sample_type']}).")
-                    else:
+                        st.error(f"⚠️ **ALERT: High Similarity Detected ({res['sim_pct']:.2f}% ≥ 90%)!** Tampered input closely mimics Record **#{res['closest_idx']}** ({res['sample_type']}).")
+                    elif res["is_attack"]:
                         st.info(f"ℹ️ Closest Match: Record **#{res['closest_idx']}** (**{res['sim_pct']:.2f}%** similarity)")
 
                     st.markdown(f"- **Attack Type Detected:** `{res['attack_type']}`")
@@ -1117,8 +1120,8 @@ elif selected_step == STEP_LABELS[2]:
                         st.success("✅ **AUTHENTIC (Matches On-Chain Root)**")
 
                     if res["high_sim_alert"]:
-                        st.error(f"⚠️ **ALERT: High Similarity Detected ({res['sim_pct']:.2f}% ≥ 90%)!** Input closely mimics Record **#{res['closest_idx']}** ({res['sample_type']}).")
-                    else:
+                        st.error(f"⚠️ **ALERT: High Similarity Detected ({res['sim_pct']:.2f}% ≥ 90%)!** Tampered input closely mimics Record **#{res['closest_idx']}** ({res['sample_type']}).")
+                    elif res["is_attack"]:
                         st.info(f"ℹ️ Closest Match: Record **#{res['closest_idx']}** (**{res['sim_pct']:.2f}%** similarity)")
 
                     st.markdown(f"- **Attack Type Detected:** `{res['attack_type']}`")
@@ -1136,8 +1139,8 @@ elif selected_step == STEP_LABELS[2]:
                         st.success("✅ **AUTHENTIC (Matches On-Chain Root)**")
 
                     if res["high_sim_alert"]:
-                        st.error(f"⚠️ **ALERT: High Similarity Detected ({res['sim_pct']:.2f}% ≥ 90%)!** Input closely mimics Record **#{res['closest_idx']}** ({res['sample_type']}).")
-                    else:
+                        st.error(f"⚠️ **ALERT: High Similarity Detected ({res['sim_pct']:.2f}% ≥ 90%)!** Tampered input closely mimics Record **#{res['closest_idx']}** ({res['sample_type']}).")
+                    elif res["is_attack"]:
                         st.info(f"ℹ️ Closest Match: Record **#{res['closest_idx']}** (**{res['sim_pct']:.2f}%** similarity)")
 
                     st.markdown(f"- **Attack Type Detected:** `{res['attack_type']}`")
