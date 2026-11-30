@@ -1,6 +1,7 @@
 import streamlit as st
 import pandas as pd
 import json, time, random, sqlite3, hashlib
+from difflib import SequenceMatcher
 from collections import Counter
 from Crypto.Hash import keccak
 from blake3 import blake3
@@ -201,6 +202,43 @@ def verify_merkle_proof(leaf_hash, proof, trusted_root: bytes, hash_fn) -> bool:
         sibling = bytes.fromhex(sibling_hex)
         current = hash_fn(sibling + current) if side == "left" else hash_fn(current + sibling)
     return current == trusted_root
+
+# --- Helper: Similarity & Attack Analyzer for Tab 3 ---
+def compute_string_similarity(a: str, b: str) -> float:
+    if not a and not b:
+        return 100.0
+    if not a or not b:
+        return 0.0
+    return SequenceMatcher(None, a, b).ratio() * 100.0
+
+def find_closest_record(query_str: str, ing: dict, mode: str):
+    """Find the most similar record in the ingested dataset by plaintext or specific hash."""
+    best_idx = 0
+    best_score = -1.0
+    best_ref = ""
+    target_col = ing["target_col"]
+    clean_q = query_str.strip().removeprefix("0x")
+
+    for idx, r in enumerate(ing["records"]):
+        if mode == "Plaintext":
+            ref_val = str(r[target_col])
+            score = compute_string_similarity(query_str.strip(), ref_val)
+        elif mode == "SHA-256 Hash":
+            ref_val = ing["sha_entry_hexes"][idx]
+            score = compute_string_similarity(clean_q.lower(), ref_val.lower())
+        elif mode == "Keccak-256 Hash":
+            ref_val = ing["k_leaves"][idx].hex()
+            score = compute_string_similarity(clean_q.lower(), ref_val.lower())
+        else:  # BLAKE3 Hash
+            ref_val = ing["b_leaves"][idx].hex()
+            score = compute_string_similarity(clean_q.lower(), ref_val.lower())
+
+        if score > best_score:
+            best_score = score
+            best_idx = idx
+            best_ref = ref_val
+
+    return best_idx, best_score, best_ref
 
 # --- Helper: Build Downloadable Export Payloads (JSON & CSV, Combined & Separate) ---
 def build_export_bundles(ing: dict):
@@ -412,7 +450,6 @@ def init_evm():
     return w3, contract, owner, attacker, receipt.gasUsed
 
 def get_next_available_batch_id(contract) -> int:
-    """Query on-chain state directly so batch IDs never collide across Streamlit sessions."""
     candidate = contract.functions.totalBatches().call() + 1
     while contract.functions.batchExists(candidate).call():
         candidate += 1
@@ -629,6 +666,7 @@ if selected_step == STEP_LABELS[0]:
                 ing_payload["exports"] = build_export_bundles(ing_payload)
                 st.session_state["ingested"] = ing_payload
                 st.session_state.pop("sealed", None)
+                st.session_state.pop("t3_audit_result", None)
                 st.success(f"Ingested **{len(records):,}** of **{total_rows:,}** records and computed all 3 cryptographic digests & Merkle roots! Target column: **`{target_col}`**")
 
     if "ingested" in st.session_state:
@@ -733,7 +771,6 @@ elif selected_step == STEP_LABELS[1]:
                 st.error("❌ Cannot anchor an empty batch or zero Merkle root.")
             else:
                 try:
-                    # Query on-chain contract directly so batchId never collides across sessions
                     k_batch_id = get_next_available_batch_id(contract)
                     t3 = time.perf_counter()
                     tx_k = contract.functions.anchorRoot(k_batch_id, k_root, len(records)).transact({"from": owner})
@@ -822,128 +859,272 @@ elif selected_step == STEP_LABELS[1]:
         )
 
 # ------------------------------------------------------------------------------
-# STEP 3: MODULE 5 — ATTACK SIMULATION & DUAL-HASH SECURITY AUDIT
+# STEP 3: INTERACTIVE TAMPERING SANDBOX & 3-SYSTEM SIMILARITY/INTEGRITY AUDIT
 # ------------------------------------------------------------------------------
 elif selected_step == STEP_LABELS[2]:
-    st.subheader("Step 3: Live Attack Simulation & Security Audit")
+    st.subheader("Step 3: Interactive Attack Simulation, Similarity & Integrity Audit")
     if "sealed" not in st.session_state:
         st.warning("⬅️ Please complete **Step 2 (EVM Anchoring)** first before running attack simulations.")
     else:
         ing = st.session_state["ingested"]
         s = st.session_state["sealed"]
-        
-        scenario = st.selectbox("Select Attack Scenario to Execute", [
-            "Control: Authentic (No Tampering)",
-            "Level 1 (SQL Edit): Silent Record Modification",
-            "Level 1 (SQL Edit): Record Deletion",
-            "Level 2 (Insider DB Re-hash): Modify Record + Recompute Hash Chain & Local Meta",
-            "Level 2 (Insider DB Re-hash): Tail Truncation (Drop Last 5 Logs) + Recompute Meta",
-            "Level 3 (Full Compromise): Modify + Re-hash DB + Overwrite Centralized Anchor & Attempt EVM Overwrite"
-        ])
+        records = ing["records"]
+        csv_cols = ing["csv_cols"]
+        sql_cols = ing["sql_cols"]
+        target_col = ing["target_col"]
+        target_sql = sql_cols[csv_cols.index(target_col)]
+        n_records = len(records)
 
-        if st.button("🚀 Launch Attack & Audit All Systems", type="primary"):
-            records_copy = [dict(r) for r in ing["records"]]
-            csv_cols = ing["csv_cols"]
-            sql_cols = ing["sql_cols"]
-            target_col = ing["target_col"]
-            target_sql = sql_cols[csv_cols.index(target_col)]
+        # Initialize default sandbox state
+        if "t3_input_box" not in st.session_state:
+            st.session_state["t3_input_box"] = str(records[0][target_col])
+            st.session_state["t3_sample_idx"] = 0
+            st.session_state["t3_sample_type"] = "Plaintext"
 
+        st.markdown("#### 1️⃣ Configure & Inject Tampering Payload")
+        cfg_c1, cfg_c2, cfg_c3 = st.columns([2, 2, 1.5])
+        with cfg_c1:
+            attack_op = st.selectbox(
+                "Select Attack / Change Operation",
+                [
+                    "Modification (Edit Existing Record)",
+                    "Insertion (Inject New Record)",
+                    "Deletion (Remove Target Record)",
+                    "Reordering (Swap Two Records)",
+                    "Hash Injection / Forgery (Tamper Digest)"
+                ],
+                key="t3_attack_op"
+            )
+        with cfg_c2:
+            sample_source_type = st.selectbox(
+                "Random Sample Data Type",
+                ["Plaintext", "SHA-256 Hash", "Keccak-256 Hash", "BLAKE3 Hash"],
+                key="t3_sample_type"
+            )
+        with cfg_c3:
+            st.write("")
+            st.write("")
+            if st.button("🎲 Get Random Sample", use_container_width=True):
+                rand_idx = random.randint(0, n_records - 1)
+                st.session_state["t3_sample_idx"] = rand_idx
+                if sample_source_type == "Plaintext":
+                    st.session_state["t3_input_box"] = str(records[rand_idx][target_col])
+                elif sample_source_type == "SHA-256 Hash":
+                    st.session_state["t3_input_box"] = ing["sha_entry_hexes"][rand_idx]
+                elif sample_source_type == "Keccak-256 Hash":
+                    st.session_state["t3_input_box"] = ing["k_leaves"][rand_idx].hex()
+                else:
+                    st.session_state["t3_input_box"] = ing["b_leaves"][rand_idx].hex()
+
+        # Index controls depending on selected operation
+        idx_c1, idx_c2 = st.columns(2)
+        with idx_c1:
+            target_idx = st.number_input(
+                "Target Record Index",
+                min_value=0,
+                max_value=max(0, n_records - 1),
+                value=min(st.session_state.get("t3_sample_idx", 0), max(0, n_records - 1)),
+                key="t3_target_idx"
+            )
+        with idx_c2:
+            swap_idx = st.number_input(
+                "Second Record Index (for Reordering Swap)",
+                min_value=0,
+                max_value=max(0, n_records - 1),
+                value=min(1, max(0, n_records - 1)),
+                disabled=("Reordering" not in attack_op),
+                key="t3_swap_idx"
+            )
+
+        user_payload = st.text_area(
+            f"Input Text / Hash Payload (Edit below to simulate Modification, Insertion, or Hash Forgery — Target Field: `{target_col}`)",
+            key="t3_input_box",
+            height=100
+        )
+
+        if st.button("🚀 Submit Changes & Run 3-System Detection Audit", type="primary"):
+            # 1. Similarity Analysis against uploaded/ingested dataset
+            closest_idx, sim_pct, closest_ref = find_closest_record(user_payload, ing, sample_source_type)
+            high_similarity_alert = sim_pct >= 90.0
+
+            # 2. Construct tampered candidate dataset & SQLite DB state
+            records_copy = [dict(r) for r in records]
             sim_conn = sqlite3.connect(":memory:")
             ing["central_conn"].backup(sim_conn)
             sim_anchor = dict(ing["central_anchor"])
-            evm_attack_log = None
 
-            if "Level 1" in scenario and "Modification" in scenario:
-                idx = len(records_copy) // 2
-                tampered_val = records_copy[idx][target_col] + " [TAMPERED]"
-                records_copy[idx][target_col] = tampered_val
-                sim_conn.execute(f"UPDATE logs SET {target_sql}=? WHERE idx=?", (tampered_val, idx))
+            detected_attack_label = attack_op.split(" (")[0]
+            injected_forged_hash = None
+
+            if "Modification" in attack_op:
+                records_copy[target_idx][target_col] = user_payload
+                sim_conn.execute(f"UPDATE logs SET {target_sql}=? WHERE idx=?", (user_payload, target_idx))
                 sim_conn.commit()
 
-            elif "Level 1" in scenario and "Deletion" in scenario:
-                idx = len(records_copy) // 2
-                del records_copy[idx]
-                sim_conn.execute("DELETE FROM logs WHERE idx=?", (idx,))
-                sim_conn.commit()
-
-            elif "Level 2" in scenario and "Modify" in scenario:
-                idx = len(records_copy) // 2
-                records_copy[idx][target_col] += " [INSIDER_EDIT]"
+            elif "Insertion" in attack_op:
+                new_rec = dict(records_copy[target_idx])
+                new_rec["record_index"] = len(records_copy)
+                new_rec[target_col] = user_payload
+                records_copy.insert(target_idx, new_rec)
+                # Rebuild SQLite rows with the inserted record while keeping original anchor
                 sim_conn.close()
                 sim_conn, _, _, _ = setup_central_baseline(records_copy, csv_cols, sql_cols)
 
-            elif "Level 2" in scenario and "Tail Truncation" in scenario:
-                records_copy = records_copy[:-TRUNCATE_K]
-                sim_conn.close()
-                sim_conn, _, _, _ = setup_central_baseline(records_copy, csv_cols, sql_cols)
+            elif "Deletion" in attack_op:
+                if len(records_copy) > 1:
+                    del records_copy[target_idx]
+                    sim_conn.execute("DELETE FROM logs WHERE idx=?", (target_idx,))
+                    sim_conn.commit()
+                else:
+                    st.warning("Dataset only has 1 record; cannot delete the last remaining row.")
 
-            elif "Level 3" in scenario:
-                idx = len(records_copy) // 2
-                records_copy[idx][target_col] += " [ROOT_COMPROMISE]"
-                sim_conn.close()
-                sim_conn, forged_anchor, _, _ = setup_central_baseline(records_copy, csv_cols, sql_cols)
-                sim_anchor = forged_anchor
+            elif "Reordering" in attack_op:
+                if target_idx != swap_idx:
+                    records_copy[target_idx], records_copy[swap_idx] = records_copy[swap_idx], records_copy[target_idx]
+                    sim_conn.close()
+                    sim_conn, _, _, _ = setup_central_baseline(records_copy, csv_cols, sql_cols)
+                else:
+                    detected_attack_label = "No-Op (Same Index Selected)"
 
-                forged_root = b"\xff" * 32
-                attempts = []
-                for role, acct in [("External Attacker", attacker_account), ("Compromised Owner", owner)]:
-                    try:
-                        tx = contract.functions.anchorRoot(s["keccak"]["batch_id"], forged_root, len(records_copy)).transact({"from": acct})
-                        w3.eth.wait_for_transaction_receipt(tx)
-                        attempts.append(f"❌ {role}: Overwrite succeeded!")
-                    except Exception as e:
-                        attempts.append(f"🛡️ {role}: REVERTED by Smart Contract ({str(e).splitlines()[0][:65]}...)")
-                evm_attack_log = attempts
+            elif "Hash Injection" in attack_op:
+                injected_forged_hash = user_payload.strip().removeprefix("0x")
+                sim_conn.execute("UPDATE logs SET entry_hash=? WHERE idx=?", (injected_forged_hash, target_idx))
+                sim_conn.commit()
 
-            res_chain = verify_central(sim_conn, sim_anchor, csv_cols, sql_cols, mode="chain_only")
-            res_local = verify_central(sim_conn, sim_anchor, csv_cols, sql_cols, mode="chain_merkle_local")
-            res_anc   = verify_central(sim_conn, sim_anchor, csv_cols, sql_cols, mode="anchored")
+            # 3. Audit System 1: Centralized Baseline (SHA-256)
+            res_sha = verify_central(sim_conn, sim_anchor, csv_cols, sql_cols, mode="anchored")
             sim_conn.close()
 
+            # 4. Audit System 2: Blockchain-1 (Keccak-256)
             t_k = time.perf_counter()
             onchain_k_root, onchain_k_count, _, _ = contract.functions.getBatch(s["keccak"]["batch_id"]).call()
             cand_k_leaves = [hash_record(r, csv_cols, keccak256) for r in records_copy]
+            if injected_forged_hash is not None:
+                try:
+                    forged_bytes = bytes.fromhex(injected_forged_hash)
+                    if len(forged_bytes) == 32:
+                        cand_k_leaves[target_idx] = forged_bytes
+                    else:
+                        cand_k_leaves[target_idx] = keccak256(injected_forged_hash.encode("utf-8"))
+                except ValueError:
+                    cand_k_leaves[target_idx] = keccak256(injected_forged_hash.encode("utf-8"))
             cand_k_root = build_merkle_tree(cand_k_leaves, keccak256)[-1][0]
-            k_authentic = (cand_k_root == bytes(onchain_k_root)) and (len(records_copy) == onchain_k_count)
+            k_tampered = (cand_k_root != bytes(onchain_k_root)) or (len(records_copy) != onchain_k_count)
             k_audit_ms = (time.perf_counter() - t_k) * 1000
 
+            # 5. Audit System 3: Blockchain-2 (BLAKE3)
             t_b = time.perf_counter()
             onchain_b_root, onchain_b_count, _, _ = contract.functions.getBatch(s["blake3"]["batch_id"]).call()
             cand_b_leaves = [hash_record(r, csv_cols, blake3_256) for r in records_copy]
+            if injected_forged_hash is not None:
+                try:
+                    forged_bytes = bytes.fromhex(injected_forged_hash)
+                    if len(forged_bytes) == 32:
+                        cand_b_leaves[target_idx] = forged_bytes
+                    else:
+                        cand_b_leaves[target_idx] = blake3_256(injected_forged_hash.encode("utf-8"))
+                except ValueError:
+                    cand_b_leaves[target_idx] = blake3_256(injected_forged_hash.encode("utf-8"))
             cand_b_root = build_merkle_tree(cand_b_leaves, blake3_256)[-1][0]
-            b_authentic = (cand_b_root == bytes(onchain_b_root)) and (len(records_copy) == onchain_b_count)
+            b_tampered = (cand_b_root != bytes(onchain_b_root)) or (len(records_copy) != onchain_b_count)
             b_audit_ms = (time.perf_counter() - t_b) * 1000
 
+            st.session_state["t3_audit_result"] = {
+                "attack_type": detected_attack_label,
+                "target_idx": target_idx,
+                "swap_idx": swap_idx,
+                "sample_type": sample_source_type,
+                "closest_idx": closest_idx,
+                "sim_pct": sim_pct,
+                "closest_ref": closest_ref,
+                "high_sim_alert": high_similarity_alert,
+                "sha": {
+                    "tampered": res_sha["tampered"],
+                    "reasons": res_sha["reasons"],
+                    "t_ms": res_sha["t_ms"]
+                },
+                "keccak": {
+                    "tampered": k_tampered,
+                    "onchain_root": "0x" + bytes(onchain_k_root).hex(),
+                    "cand_root": "0x" + cand_k_root.hex(),
+                    "t_ms": k_audit_ms
+                },
+                "blake3": {
+                    "tampered": b_tampered,
+                    "onchain_root": "0x" + bytes(onchain_b_root).hex(),
+                    "cand_root": "0x" + cand_b_root.hex(),
+                    "t_ms": b_audit_ms
+                }
+            }
+
+        # ----------------------------------------------------------------------
+        # BOTTOM SECTION: THREE SEPARATE DETECTION REGIONS
+        # ----------------------------------------------------------------------
+        if "t3_audit_result" in st.session_state:
+            res = st.session_state["t3_audit_result"]
             st.divider()
-            if evm_attack_log:
-                st.markdown("#### 🔒 Smart Contract On-Chain Defense Log")
-                for line in evm_attack_log:
-                    st.write(line)
+            st.markdown("### 2️⃣ Detection & Similarity Audit Results (3 Independent Systems)")
 
-            c1, c2, c3 = st.columns(3)
-            with c1:
-                st.markdown("### 🏢 Centralized (SHA-256)")
-                st.write(f"**`chain_only`:** {'🚨 TAMPERED' if res_chain['tampered'] else '✅ PASSED (Bypassed!)' if 'Control' not in scenario else '✅ AUTHENTIC'}")
-                st.write(f"**`chain_merkle_local`:** {'🚨 TAMPERED' if res_local['tampered'] else '✅ PASSED (Bypassed!)' if 'Control' not in scenario else '✅ AUTHENTIC'}")
-                st.write(f"**`anchored`:** {'🚨 TAMPERED' if res_anc['tampered'] else '✅ PASSED (Bypassed!)' if 'Control' not in scenario else '✅ AUTHENTIC'}")
-                if res_anc["reasons"]:
-                    st.caption(f"Flags: {res_anc['reasons']}")
+            reg1, reg2, reg3 = st.columns(3)
 
-            with c2:
-                st.markdown("### ⛓️ Keccak-256 EVM Anchor")
-                if k_authentic:
-                    st.success("✅ AUTHENTIC")
-                else:
-                    st.error("🚨 TAMPERING DETECTED")
-                st.code(f"On-Chain:  0x{bytes(onchain_k_root).hex()[:24]}...\nCandidate: 0x{cand_k_root.hex()[:24]}...\nLatency:   {k_audit_ms:.2f} ms")
+            # --- REGION 1: BASELINE (SHA-256) ---
+            with reg1:
+                with st.container(border=True):
+                    st.markdown("#### 🏢 Baseline (SHA-256)")
+                    if res["sha"]["tampered"]:
+                        st.error(f"🚨 **INTEGRITY VIOLATION DETECTED**")
+                    else:
+                        st.success("✅ **AUTHENTIC (No Tampering)**")
 
-            with c3:
-                st.markdown("### ⚡ BLAKE3 EVM Anchor")
-                if b_authentic:
-                    st.success("✅ AUTHENTIC")
-                else:
-                    st.error("🚨 TAMPERING DETECTED")
-                st.code(f"On-Chain:  0x{bytes(onchain_b_root).hex()[:24]}...\nCandidate: 0x{cand_b_root.hex()[:24]}...\nLatency:   {b_audit_ms:.2f} ms")
+                    if res["high_sim_alert"]:
+                        st.error(f"⚠️ **ALERT: High Similarity Detected ({res['sim_pct']:.2f}% ≥ 90%)!** Input closely mimics Record **#{res['closest_idx']}** ({res['sample_type']}).")
+                    else:
+                        st.info(f"ℹ️ Closest Match: Record **#{res['closest_idx']}** (**{res['sim_pct']:.2f}%** similarity)")
+
+                    st.markdown(f"- **Attack Type Detected:** `{res['attack_type']}`")
+                    st.markdown(f"- **Similar Record Index:** `#{res['closest_idx']}` (`{res['sim_pct']:.2f}%`)")
+                    st.markdown(f"- **Audit Latency:** `{res['sha']['t_ms']:.2f} ms`")
+                    if res["sha"]["reasons"]:
+                        st.caption(f"SQL/Chain Flags: `{res['sha']['reasons']}`")
+                    st.text_input("Matched Reference Sample", value=res["closest_ref"], disabled=True, key="ref_sha")
+
+            # --- REGION 2: BLOCKCHAIN-1 (KECCAK-256) ---
+            with reg2:
+                with st.container(border=True):
+                    st.markdown("#### ⛓️ Blockchain-1 (Keccak-256)")
+                    if res["keccak"]["tampered"]:
+                        st.error(f"🚨 **ON-CHAIN ROOT MISMATCH**")
+                    else:
+                        st.success("✅ **AUTHENTIC (Matches On-Chain Root)**")
+
+                    if res["high_sim_alert"]:
+                        st.error(f"⚠️ **ALERT: High Similarity Detected ({res['sim_pct']:.2f}% ≥ 90%)!** Input closely mimics Record **#{res['closest_idx']}** ({res['sample_type']}).")
+                    else:
+                        st.info(f"ℹ️ Closest Match: Record **#{res['closest_idx']}** (**{res['sim_pct']:.2f}%** similarity)")
+
+                    st.markdown(f"- **Attack Type Detected:** `{res['attack_type']}`")
+                    st.markdown(f"- **Similar Record Index:** `#{res['closest_idx']}` (`{res['sim_pct']:.2f}%`)")
+                    st.markdown(f"- **Audit Latency:** `{res['keccak']['t_ms']:.2f} ms`")
+                    st.code(f"On-Chain:  {res['keccak']['onchain_root'][:22]}...\nCandidate: {res['keccak']['cand_root'][:22]}...", language="text")
+
+            # --- REGION 3: BLOCKCHAIN-2 (BLAKE3) ---
+            with reg3:
+                with st.container(border=True):
+                    st.markdown("#### ⚡ Blockchain-2 (BLAKE3)")
+                    if res["blake3"]["tampered"]:
+                        st.error(f"🚨 **ON-CHAIN ROOT MISMATCH**")
+                    else:
+                        st.success("✅ **AUTHENTIC (Matches On-Chain Root)**")
+
+                    if res["high_sim_alert"]:
+                        st.error(f"⚠️ **ALERT: High Similarity Detected ({res['sim_pct']:.2f}% ≥ 90%)!** Input closely mimics Record **#{res['closest_idx']}** ({res['sample_type']}).")
+                    else:
+                        st.info(f"ℹ️ Closest Match: Record **#{res['closest_idx']}** (**{res['sim_pct']:.2f}%** similarity)")
+
+                    st.markdown(f"- **Attack Type Detected:** `{res['attack_type']}`")
+                    st.markdown(f"- **Similar Record Index:** `#{res['closest_idx']}` (`{res['sim_pct']:.2f}%`)")
+                    st.markdown(f"- **Audit Latency:** `{res['blake3']['t_ms']:.2f} ms`")
+                    st.code(f"On-Chain:  {res['blake3']['onchain_root'][:22]}...\nCandidate: {res['blake3']['cand_root'][:22]}...", language="text")
 
     st.divider()
     nav_col1, _, nav_col2 = st.columns([1, 3, 1])
