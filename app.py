@@ -554,4 +554,103 @@ with tab3:
             cand_k_leaves = [hash_record(r, csv_cols, keccak256) for r in records_copy]
             cand_k_root = build_merkle_tree(cand_k_leaves, keccak256)[-1][0]
             k_authentic = (cand_k_root == bytes(onchain_k_root)) and (len(records_copy) == onchain_k_count)
-            k_audit_ms = (time.perf_counter() -
+            k_audit_ms = (time.perf_counter() - t_k) * 1000
+
+            # Audit BLAKE3 On-Chain Anchor
+            t_b = time.perf_counter()
+            onchain_b_root, onchain_b_count, _, _ = contract.functions.getBatch(s["blake3"]["batch_id"]).call()
+            cand_b_leaves = [hash_record(r, csv_cols, blake3_256) for r in records_copy]
+            cand_b_root = build_merkle_tree(cand_b_leaves, blake3_256)[-1][0]
+            b_authentic = (cand_b_root == bytes(onchain_b_root)) and (len(records_copy) == onchain_b_count)
+            b_audit_ms = (time.perf_counter() - t_b) * 1000
+
+            st.divider()
+            if evm_attack_log:
+                st.markdown("#### 🔒 Smart Contract On-Chain Defense Log")
+                for line in evm_attack_log:
+                    st.write(line)
+
+            c1, c2, c3 = st.columns(3)
+            with c1:
+                st.markdown("### 🏢 Centralized (SHA-256)")
+                st.write(f"**`chain_only`:** {'🚨 TAMPERED' if res_chain['tampered'] else '✅ PASSED (Bypassed!)' if 'Control' not in scenario else '✅ AUTHENTIC'}")
+                st.write(f"**`chain_merkle_local`:** {'🚨 TAMPERED' if res_local['tampered'] else '✅ PASSED (Bypassed!)' if 'Control' not in scenario else '✅ AUTHENTIC'}")
+                st.write(f"**`anchored`:** {'🚨 TAMPERED' if res_anc['tampered'] else '✅ PASSED (Bypassed!)' if 'Control' not in scenario else '✅ AUTHENTIC'}")
+                if res_anc["reasons"]:
+                    st.caption(f"Flags: {res_anc['reasons']}")
+
+            with c2:
+                st.markdown("### ⛓️ Keccak-256 EVM Anchor")
+                if k_authentic:
+                    st.success("✅ AUTHENTIC")
+                else:
+                    st.error("🚨 TAMPERING DETECTED")
+                st.code(f"On-Chain:  0x{bytes(onchain_k_root).hex()[:24]}...\nCandidate: 0x{cand_k_root.hex()[:24]}...\nLatency:   {k_audit_ms:.2f} ms")
+
+            with c3:
+                st.markdown("### ⚡ BLAKE3 EVM Anchor")
+                if b_authentic:
+                    st.success("✅ AUTHENTIC")
+                else:
+                    st.error("🚨 TAMPERING DETECTED")
+                st.code(f"On-Chain:  0x{bytes(onchain_b_root).hex()[:24]}...\nCandidate: 0x{cand_b_root.hex()[:24]}...\nLatency:   {b_audit_ms:.2f} ms")
+
+# ------------------------------------------------------------------------------
+# TAB 4: DUAL O(log N) MERKLE INCLUSION PROOFS
+# ------------------------------------------------------------------------------
+with tab4:
+    st.subheader("Step 4: Dual $O(\log N)$ Single-Record Merkle Inclusion Proof")
+    st.write("Verify a single log record simultaneously against both the **Keccak-256** and **BLAKE3** on-chain Merkle roots.")
+    
+    if "sealed" not in st.session_state:
+        st.warning("⬅️ Please build Merkle trees and anchor them in **Step 2** first.")
+    else:
+        ing = st.session_state["ingested"]
+        s = st.session_state["sealed"]
+        records = ing["records"]
+        target_col = ing["target_col"]
+
+        leaf_idx = st.number_input("Select Record Index to Audit", min_value=0, max_value=len(records)-1, value=0)
+        record_to_check = dict(records[leaf_idx])
+        
+        edited_content = st.text_input(
+            f"Record #{leaf_idx} (`{target_col}`) — Edit text below to test tamper rejection:",
+            value=record_to_check[target_col]
+        )
+        record_to_check[target_col] = edited_content
+
+        if st.button("Verify Dual Merkle Inclusion Proofs (Keccak-256 & BLAKE3)", type="primary"):
+            # Keccak-256 Proof
+            t_k = time.perf_counter()
+            onchain_k_root, _, _, _ = contract.functions.getBatch(s["keccak"]["batch_id"]).call()
+            k_leaf = hash_record(record_to_check, ing["csv_cols"], keccak256)
+            k_proof = generate_merkle_proof(s["keccak"]["tree"], leaf_idx)
+            k_valid = verify_merkle_proof(k_leaf, k_proof, bytes(onchain_k_root), keccak256)
+            k_ms = (time.perf_counter() - t_k) * 1000
+
+            # BLAKE3 Proof
+            t_b = time.perf_counter()
+            onchain_b_root, _, _, _ = contract.functions.getBatch(s["blake3"]["batch_id"]).call()
+            b_leaf = hash_record(record_to_check, ing["csv_cols"], blake3_256)
+            b_proof = generate_merkle_proof(s["blake3"]["tree"], leaf_idx)
+            b_valid = verify_merkle_proof(b_leaf, b_proof, bytes(onchain_b_root), blake3_256)
+            b_ms = (time.perf_counter() - t_b) * 1000
+
+            col1, col2 = st.columns(2)
+            with col1:
+                st.markdown("#### ⛓️ Keccak-256 Inclusion Proof")
+                if k_valid:
+                    st.success(f"✅ **AUTHENTIC** ({len(k_proof)} steps, {k_ms:.3f} ms)")
+                else:
+                    st.error("🚨 **TAMPERED** — Root mismatch!")
+                with st.expander("View Keccak-256 Audit Path"):
+                    st.json([{"step": i+1, "side": side, "hash": "0x" + h} for i, (side, h) in enumerate(k_proof)])
+
+            with col2:
+                st.markdown("#### ⚡ BLAKE3 Inclusion Proof")
+                if b_valid:
+                    st.success(f"✅ **AUTHENTIC** ({len(b_proof)} steps, {b_ms:.3f} ms)")
+                else:
+                    st.error("🚨 **TAMPERED** — Root mismatch!")
+                with st.expander("View BLAKE3 Audit Path"):
+                    st.json([{"step": i+1, "side": side, "hash": "0x" + h} for i, (side, h) in enumerate(b_proof)])
