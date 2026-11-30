@@ -613,7 +613,7 @@ with st.sidebar:
         st.write(f"📄 File: `{st.session_state['dataset_name']}`")
     st.write("✅ Step 1: Ingested" if "ingested" in st.session_state else "⬜ Step 1: Pending Ingestion")
     st.write("✅ Step 2: Anchored On-Chain" if "sealed" in st.session_state else "⬜ Step 2: Pending Anchor")
-    st.write(f"📜 Logged Attacks: **{len(st.session_state['attack_history'])}**")
+    st.write(f"📜 Session Attacks: **{len(st.session_state['attack_history'])}**")
     st.divider()
     st.markdown("### Active Hash Pipelines")
     st.markdown("- **SHA-256:** Centralized SQLite baseline chain\n- **Keccak-256:** 256-bit EVM-native sponge hash\n- **BLAKE3:** 256-bit parallel Merkle-tree hash")
@@ -991,7 +991,7 @@ elif selected_step == STEP_LABELS[1]:
         )
 
 # ------------------------------------------------------------------------------
-# STEP 3: INTERACTIVE TAMPERING SANDBOX, 3-SYSTEM AUDIT & ATTACK HISTORY LOG
+# STEP 3: INTERACTIVE TAMPERING SANDBOX, 3-SYSTEM AUDIT & HISTORY LOG
 # ------------------------------------------------------------------------------
 elif selected_step == STEP_LABELS[2]:
     st.subheader("Step 3: Interactive Attack Simulation, Similarity & Integrity Audit")
@@ -1007,7 +1007,6 @@ elif selected_step == STEP_LABELS[2]:
         target_sql = sql_cols[csv_cols.index(target_col)]
         n_records = len(records)
 
-        # Two-way synchronization callbacks between Target Record Index, Data Type, and Text Area
         def sync_payload_from_controls():
             idx = int(st.session_state["t3_target_idx"])
             dtype = st.session_state["t3_sample_type"]
@@ -1019,7 +1018,6 @@ elif selected_step == STEP_LABELS[2]:
             dtype = st.session_state["t3_sample_type"]
             st.session_state["t3_input_box"] = get_record_field_value(ing, rand_idx, dtype)
 
-        # Initialize default sandbox state safely
         if "t3_target_idx" not in st.session_state or st.session_state["t3_target_idx"] >= n_records:
             st.session_state["t3_target_idx"] = 0
         if "t3_sample_type" not in st.session_state:
@@ -1078,12 +1076,9 @@ elif selected_step == STEP_LABELS[2]:
                 hash_algo_label=hash_algo_label
             )
 
-            # Determine which specific system(s) are targeted by the attack
-            attack_targets_sha = is_attack and (sample_source_type in ("Plaintext", "SHA-256 Hash"))
             attack_targets_keccak = is_attack and (sample_source_type in ("Plaintext", "Keccak-256 Hash"))
             attack_targets_blake3 = is_attack and (sample_source_type in ("Plaintext", "BLAKE3 Hash"))
 
-            # Build candidate dataset & apply tampering ONLY to the targeted system(s)
             records_copy = [dict(r) for r in records]
             sim_conn = sqlite3.connect(":memory:")
             ing["central_conn"].backup(sim_conn)
@@ -1102,12 +1097,10 @@ elif selected_step == STEP_LABELS[2]:
                         sim_conn.execute(f"UPDATE logs SET {target_sql}=? WHERE idx=?", (user_payload, target_idx))
                         sim_conn.commit()
                 elif sample_source_type == "SHA-256 Hash":
-                    # Only modify SHA-256 entry_hash in SQLite; leave records_copy untouched for Keccak & BLAKE3
                     clean_forged = user_payload.strip().removeprefix("0x").removeprefix("0X")
                     sim_conn.execute("UPDATE logs SET entry_hash=? WHERE idx=?", (clean_forged, target_idx))
                     sim_conn.commit()
 
-            # Only trigger the >= 90% similarity alert when an actual attack/tampering occurred
             high_similarity_alert = is_attack and (sim_pct >= 90.0)
 
             # Audit System 1: Centralized Baseline (SHA-256)
@@ -1164,11 +1157,12 @@ elif selected_step == STEP_LABELS[2]:
             }
             st.session_state["t3_audit_result"] = audit_record
 
-            # Record into persistent session attack history whenever an attack occurs
+            # Store in active browser session state (in-memory only)
             if is_attack:
-                event_id = len(st.session_state["attack_history"]) + 1
-                st.session_state["attack_history"].append({
-                    "attack_id": event_id,
+                existing = st.session_state["attack_history"]
+                next_id = max((item.get("attack_id", 0) for item in existing), default=0) + 1
+                existing.append({
+                    "attack_id": next_id,
                     "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     "dataset": st.session_state.get("dataset_name", "Dataset"),
                     "target_record_idx": target_idx,
@@ -1265,7 +1259,7 @@ elif selected_step == STEP_LABELS[2]:
                     st.code(f"On-Chain:  {res['blake3']['onchain_root'][:22]}...\nCandidate: {res['blake3']['cand_root'][:22]}...", language="text")
 
         # ----------------------------------------------------------------------
-        # BOTTOM SECTION: PERSISTENT ATTACK AUDIT HISTORY LOG
+        # BOTTOM SECTION: SESSION ATTACK AUDIT HISTORY LOG + MANUAL DOWNLOAD
         # ----------------------------------------------------------------------
         st.divider()
         st.markdown("### 3️⃣ Attack Audit History Log (Forensic Reference)")
@@ -1274,7 +1268,7 @@ elif selected_step == STEP_LABELS[2]:
         if not history:
             st.info("No attacks recorded yet. Modify, insert, delete, or reorder a record above and submit to log an attack event here.")
         else:
-            high_sim_count = sum(1 for item in history if item["high_sim_alert"])
+            high_sim_count = sum(1 for item in history if item.get("high_sim_alert"))
             top_attack = Counter(item["attack_type_detected"].split(":")[0].split(" (")[0] for item in history).most_common(1)[0][0]
 
             h_m1, h_m2, h_m3 = st.columns(3)
@@ -1287,11 +1281,12 @@ elif selected_step == STEP_LABELS[2]:
                 history_table_rows.append({
                     "ID": f"#{item['attack_id']}",
                     "Timestamp": item["timestamp"],
+                    "Dataset": item.get("dataset", "Dataset"),
                     "Row #": item["target_record_idx"],
                     "Mode": item["data_mode"],
                     "Detected Attack Type": item["attack_type_detected"],
                     "Closest Match": f"#{item['closest_record_idx']} ({item['similarity_pct']:.2f}%)",
-                    "≥90% Alert": "🚨 YES" if item["high_sim_alert"] else "—",
+                    "≥90% Alert": "🚨 YES" if item.get("high_sim_alert") else "—",
                     "SHA-256": f"🚨 {item['baseline_sha256_status']}" if item["baseline_sha256_status"] == "TAMPERED" else "✅ AUTHENTIC",
                     "Keccak-256": f"🚨 {item['blockchain1_keccak256_status']}" if item["blockchain1_keccak256_status"] == "TAMPERED" else "✅ AUTHENTIC",
                     "BLAKE3": f"🚨 {item['blockchain2_blake3_status']}" if item["blockchain2_blake3_status"] == "TAMPERED" else "✅ AUTHENTIC"
@@ -1320,7 +1315,7 @@ elif selected_step == STEP_LABELS[2]:
             exp_c1, exp_c2, exp_c3 = st.columns([1.5, 1.5, 1])
             with exp_c1:
                 st.download_button(
-                    label="📥 Export Attack History (.csv)",
+                    label="📥 Download History to PC (.csv)",
                     data=hist_df.to_csv(index=False),
                     file_name=f"attack_audit_history_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
                     mime="text/csv",
@@ -1328,7 +1323,7 @@ elif selected_step == STEP_LABELS[2]:
                 )
             with exp_c2:
                 st.download_button(
-                    label="📥 Export Attack History (.json)",
+                    label="📥 Download History to PC (.json)",
                     data=json.dumps(history, indent=2, ensure_ascii=False),
                     file_name=f"attack_audit_history_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json",
                     mime="application/json",
@@ -1338,6 +1333,28 @@ elif selected_step == STEP_LABELS[2]:
                 if st.button("🗑️ Clear History", use_container_width=True):
                     st.session_state["attack_history"] = []
                     st.rerun()
+
+        with st.expander("📤 Restore / Merge Saved Attack History File (.json)", expanded=False):
+            uploaded_hist = st.file_uploader("Upload a previously downloaded `attack_audit_history_*.json` file", type=["json"], key="hist_restore_uploader")
+            if uploaded_hist is not None:
+                if st.button("Merge Imported History into Session Log"):
+                    try:
+                        imported_items = json.loads(uploaded_hist.read().decode("utf-8"))
+                        if isinstance(imported_items, list):
+                            current_hist = st.session_state["attack_history"]
+                            next_id = max((item.get("attack_id", 0) for item in current_hist), default=0) + 1
+                            for entry in imported_items:
+                                if isinstance(entry, dict) and "attack_type_detected" in entry:
+                                    entry_copy = dict(entry)
+                                    entry_copy["attack_id"] = next_id
+                                    current_hist.append(entry_copy)
+                                    next_id += 1
+                            st.success(f"Merged {len(imported_items)} historical record(s) into the active session log!")
+                            st.rerun()
+                        else:
+                            st.error("❌ Invalid JSON structure: expected a list of attack records.")
+                    except Exception as e:
+                        st.error(f"❌ Failed to import JSON file: `{e}`")
 
     st.divider()
     nav_col1, _, nav_col2 = st.columns([1, 3, 1])
