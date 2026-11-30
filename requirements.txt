@@ -1,0 +1,7 @@
+streamlit
+pandas
+pycryptodome
+blake3
+web3
+eth-tester[py-evm]
+py-solc-x

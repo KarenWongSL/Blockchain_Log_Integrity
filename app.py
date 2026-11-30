@@ -1,0 +1,631 @@
+import streamlit as st
+import pandas as pd
+import json, time, random, math, sqlite3, hashlib
+from collections import Counter
+from Crypto.Hash import keccak
+from blake3 import blake3
+from solcx import install_solc, set_solc_version, compile_source
+from web3 import Web3, EthereumTesterProvider
+
+# ==============================================================================
+# PAGE CONFIGURATION
+# ==============================================================================
+st.set_page_config(
+    page_title="Blockchain Log Integrity Verification System",
+    page_icon="🛡️",
+    layout="wide"
+)
+
+# ==============================================================================
+# CORE CRYPTOGRAPHIC & PIPELINE FUNCTIONS (MODULES 1–5)
+# ==============================================================================
+GENESIS = "00" * 32
+SALT_BYTES = 16
+TRUNCATE_K = 5
+
+def keccak256(data: bytes) -> bytes:
+    h = keccak.new(digest_bits=256)
+    h.update(data)
+    return h.digest()
+
+def blake3_256(data: bytes) -> bytes:
+    return blake3(data).digest()
+
+# --- Module 1: Ingestion ---
+def detect_target_column(df: pd.DataFrame) -> str:
+    cols = list(df.columns)
+    for preferred in ("Content", "content", "Message", "message", "Msg", "msg", "Log", "log"):
+        if preferred in cols:
+            return preferred
+    lower_map = {c.lower(): c for c in cols}
+    for preferred in ("content", "message", "msg", "log", "description", "details"):
+        if preferred in lower_map:
+            return lower_map[preferred]
+    return max(cols, key=lambda c: df[c].astype(str).str.len().mean())
+
+def ingest_dataframe(df: pd.DataFrame, seed: int = 42):
+    df = df.astype(str).fillna("")
+    csv_cols = list(df.columns)
+    sql_cols = [f"c{i}" for i in range(len(csv_cols))]
+    target_col = detect_target_column(df)
+    rng = random.Random(seed)
+    records = []
+    for idx, row in df.iterrows():
+        rec = {col: row[col] for col in csv_cols}
+        rec["record_index"] = idx
+        rec["salt_hex"] = rng.randbytes(SALT_BYTES).hex()
+        records.append(rec)
+    return df, records, csv_cols, sql_cols, target_col
+
+# --- Module 2: Centralized Baseline (SHA-256) ---
+def sha256_canonical_payload(fields, csv_cols) -> bytes:
+    return json.dumps(dict(zip(csv_cols, fields)), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+def sha256_entry_hash_hex(fields, csv_cols) -> str:
+    return hashlib.sha256(sha256_canonical_payload(fields, csv_cols)).hexdigest()
+
+def sha256_chain_next(prev_hex: str, entry_hex: str) -> str:
+    return hashlib.sha256(bytes.fromhex(prev_hex) + bytes.fromhex(entry_hex)).hexdigest()
+
+def sha256_merkle_root(leaves) -> bytes:
+    if not leaves:
+        return b""
+    level = list(leaves)
+    while len(level) > 1:
+        nxt = [hashlib.sha256(level[i] + level[i + 1]).digest() for i in range(0, len(level) - 1, 2)]
+        if len(level) % 2 == 1:
+            nxt.append(level[-1])
+        level = nxt
+    return level[0]
+
+def setup_central_baseline(records, csv_cols, sql_cols):
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    col_defs = ", ".join(f"{sc} TEXT" for sc in sql_cols)
+    conn.executescript(f"""
+        CREATE TABLE logs (idx INTEGER PRIMARY KEY, {col_defs}, entry_hash TEXT, prev_hash TEXT, chain_hash TEXT);
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+    """)
+    insert_sql = f"INSERT INTO logs VALUES ({','.join(['?'] * (len(sql_cols) + 4))})"
+    prev = GENESIS
+    entry_hashes = []
+    for pos, rec in enumerate(records):
+        fields = tuple(rec[c] for c in csv_cols)
+        e = sha256_entry_hash_hex(fields, csv_cols)
+        c = sha256_chain_next(prev, e)
+        conn.execute(insert_sql, (pos, *fields, e, prev, c))
+        entry_hashes.append(bytes.fromhex(e))
+        prev = c
+    
+    root_hex = sha256_merkle_root(entry_hashes).hex()
+    meta = {"count": str(len(records)), "head_hash": prev, "merkle_root": root_hex}
+    conn.executemany("INSERT OR REPLACE INTO meta VALUES (?,?)", list(meta.items()))
+    conn.commit()
+    
+    anchor = {
+        "count": len(records),
+        "head_hash": prev,
+        "merkle_root": root_hex,
+        "sealed_at_unix": int(time.time())
+    }
+    return conn, anchor
+
+def verify_central(conn, anchor, csv_cols, sql_cols, mode="anchored"):
+    t0 = time.perf_counter()
+    row_sql = f"SELECT idx, {', '.join(sql_cols)}, entry_hash, prev_hash, chain_hash FROM logs ORDER BY idx"
+    rows = conn.execute(row_sql).fetchall()
+    flagged, reasons = set(), Counter()
+    prev, entry_hashes = GENESIS, []
+    n_fields = len(csv_cols)
+
+    for pos, r in enumerate(rows):
+        idx = r[0]
+        fields = r[1:1 + n_fields]
+        s_entry, s_prev, s_chain = r[1 + n_fields], r[2 + n_fields], r[3 + n_fields]
+        e = sha256_entry_hash_hex(fields, csv_cols)
+        c = sha256_chain_next(prev, e)
+        if idx != pos:     flagged.add(pos); reasons["index_gap"] += 1
+        if s_entry != e:   flagged.add(pos); reasons["entry_hash_mismatch"] += 1
+        if s_prev != prev: flagged.add(pos); reasons["prev_link_broken"] += 1
+        if s_chain != c:   flagged.add(pos); reasons["chain_hash_mismatch"] += 1
+        entry_hashes.append(bytes.fromhex(e))
+        prev = c
+
+    count, head, root = len(rows), prev, sha256_merkle_root(entry_hashes).hex()
+    tampered = bool(flagged)
+
+    if mode in ("chain_merkle_local", "anchored"):
+        meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+        if str(count) != meta.get("count"): tampered = True; reasons["local_count_mismatch"] += 1
+        if head != meta.get("head_hash"):   tampered = True; reasons["local_head_mismatch"] += 1
+        if root != meta.get("merkle_root"): tampered = True; reasons["local_merkle_root_mismatch"] += 1
+
+    if mode == "anchored":
+        if count != anchor["count"]:             tampered = True; reasons["anchor_count_mismatch"] += 1
+        if head != anchor["head_hash"]:          tampered = True; reasons["anchor_head_mismatch"] += 1
+        if root != anchor["merkle_root"]:        tampered = True; reasons["anchor_merkle_root_mismatch"] += 1
+
+    return {
+        "tampered": tampered,
+        "reasons": dict(reasons),
+        "t_ms": (time.perf_counter() - t0) * 1000
+    }
+
+# --- Module 3: Dual-Hash Salted Merkle Tree (Keccak-256 & BLAKE3) ---
+def canonical_record_payload(record: dict, csv_cols) -> bytes:
+    fields = [str(record[c]) for c in csv_cols] + [str(record["salt_hex"])]
+    return json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+def hash_record(record: dict, csv_cols, hash_fn) -> bytes:
+    return hash_fn(canonical_record_payload(record, csv_cols))
+
+def build_merkle_tree(leaf_hashes, hash_fn):
+    levels = [list(leaf_hashes)]
+    while len(levels[-1]) > 1:
+        current = levels[-1]
+        next_level = []
+        for i in range(0, len(current), 2):
+            left = current[i]
+            right = current[i + 1] if i + 1 < len(current) else current[i]
+            next_level.append(hash_fn(left + right))
+        levels.append(next_level)
+    return levels
+
+def generate_merkle_proof(tree, leaf_index):
+    proof = []
+    index = leaf_index
+    for level in tree[:-1]:
+        if index % 2 == 0:
+            sibling_index = index + 1 if index + 1 < len(level) else index
+            proof.append(("right", level[sibling_index].hex()))
+        else:
+            sibling_index = index - 1
+            proof.append(("left", level[sibling_index].hex()))
+        index //= 2
+    return proof
+
+def verify_merkle_proof(leaf_hash, proof, trusted_root: bytes, hash_fn) -> bool:
+    current = leaf_hash
+    for side, sibling_hex in proof:
+        sibling = bytes.fromhex(sibling_hex)
+        current = hash_fn(sibling + current) if side == "left" else hash_fn(current + sibling)
+    return current == trusted_root
+
+# --- Module 4: Local EVM Smart Contract ---
+SOLIDITY_SOURCE = r'''
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+contract LogRegistry {
+    struct LogBatch {
+        bytes32 merkleRoot;
+        uint256 recordCount;
+        uint256 timestamp;
+        address submitter;
+    }
+
+    address public immutable owner;
+    uint256 public totalBatches;
+    mapping(uint256 => LogBatch) private batches;
+    mapping(uint256 => bool) public batchExists;
+
+    modifier onlyOwner() {
+        require(msg.sender == owner, "Only owner");
+        _;
+    }
+
+    constructor() {
+        owner = msg.sender;
+        totalBatches = 0;
+    }
+
+    function anchorRoot(uint256 batchId, bytes32 merkleRoot, uint256 recordCount) external onlyOwner {
+        require(batchId > 0, "Invalid batch ID");
+        require(!batchExists[batchId], "Batch already exists");
+        require(merkleRoot != bytes32(0), "Empty root");
+        require(recordCount > 0, "Empty batch");
+
+        batches[batchId] = LogBatch(merkleRoot, recordCount, block.timestamp, msg.sender);
+        batchExists[batchId] = true;
+        totalBatches += 1;
+    }
+
+    function getBatch(uint256 batchId) external view returns (bytes32, uint256, uint256, address) {
+        require(batchExists[batchId], "Batch not found");
+        LogBatch memory batch = batches[batchId];
+        return (batch.merkleRoot, batch.recordCount, batch.timestamp, batch.submitter);
+    }
+}
+'''
+
+@st.cache_resource
+def init_evm():
+    solc_version = "0.8.20"
+    install_solc(solc_version)
+    set_solc_version(solc_version)
+    compiled = compile_source(SOLIDITY_SOURCE, output_values=["abi", "bin"])
+    _, contract_interface = compiled.popitem()
+    
+    w3 = Web3(EthereumTesterProvider())
+    owner = w3.eth.accounts[0]
+    attacker = w3.eth.accounts[1]
+    
+    Contract = w3.eth.contract(abi=contract_interface["abi"], bytecode=contract_interface["bin"])
+    tx_hash = Contract.constructor().transact({"from": owner})
+    receipt = w3.eth.wait_for_transaction_receipt(tx_hash)
+    contract = w3.eth.contract(address=receipt.contractAddress, abi=contract_interface["abi"])
+    return w3, contract, owner, attacker, receipt.gasUsed
+
+# ==============================================================================
+# STREAMLIT UI & INTERACTIVE WORKFLOW
+# ==============================================================================
+st.title("🛡️ Blockchain-Based Log Integrity Verification System")
+st.markdown("Dual-hash cryptographic pipeline comparing **Keccak-256 (EVM Native)** and **BLAKE3 (High-Speed)** Merkle trees anchored on Ethereum against a **Centralized SHA-256 Baseline**.")
+
+with st.spinner("Booting In-Memory Ethereum Virtual Machine (EVM) & Compiling Solidity Contract..."):
+    w3, contract, owner, attacker_account, deploy_gas = init_evm()
+
+with st.sidebar:
+    st.header("⛓️ Local EVM & Crypto Engine")
+    st.success("Connected (`eth-tester`)")
+    st.code(f"Contract: {contract.address}\nOwner:    {owner[:10]}...\nAttacker: {attacker_account[:10]}...\nDeploy Gas: {deploy_gas:,}", language="text")
+    st.divider()
+    st.markdown("### Active Hash Pipelines")
+    st.markdown("- **Keccak-256:** 256-bit EVM-native sponge hash\n- **BLAKE3:** 256-bit parallel Merkle-tree hash\n- **SHA-256:** Centralized baseline hash chain")
+
+tab1, tab2, tab3, tab4 = st.tabs([
+    "1️⃣ Data Ingestion & Leaf Hashes",
+    "2️⃣ Dual-Hash Sealing & EVM Anchor",
+    "3️⃣ Attack Simulation & Audit",
+    "4️⃣ Dual $O(\log N)$ Inclusion Proof"
+])
+
+# ------------------------------------------------------------------------------
+# TAB 1: MODULE 1 — UNIFIED DATA INGESTION + KECCAK-256 & BLAKE3 LEAF PREVIEW
+# ------------------------------------------------------------------------------
+with tab1:
+    st.subheader("Step 1: Upload Log Dataset, Attach Salts & Inspect Leaf Hashes")
+    col1, col2 = st.columns([2, 1])
+    with col1:
+        uploaded_file = st.file_uploader("Upload Structured Log CSV", type=["csv"])
+    with col2:
+        st.write("")
+        st.write("")
+        use_sample = st.button("Load Built-in Sample Logs (300 rows)", use_container_width=True)
+
+    if uploaded_file is not None:
+        st.session_state["raw_df"] = pd.read_csv(uploaded_file)
+    elif use_sample:
+        sample_data = [
+            {"LineId": str(i+1), "Date": "Dec", "Day": "10", "Time": f"06:55:{i%60:02d}",
+             "Component": "sshd", "Pid": str(24200 + i),
+             "Content": f"Failed password for invalid user admin from 192.168.1.{i%255} port {4000+i} ssh2"}
+            for i in range(300)
+        ]
+        st.session_state["raw_df"] = pd.DataFrame(sample_data)
+
+    if "raw_df" in st.session_state:
+        raw_df = st.session_state["raw_df"]
+        max_rows = min(len(raw_df), 2000)
+        batch_size = st.slider("Select Batch Size ($N$)", min_value=16, max_value=max_rows, value=min(300, max_rows), step=16)
+        
+        if st.button("Ingest & Compute Keccak-256 + BLAKE3 Leaf Hashes", type="primary"):
+            subset_df = raw_df.iloc[:batch_size].copy()
+            df, records, csv_cols, sql_cols, target_col = ingest_dataframe(subset_df, seed=42)
+            st.session_state["ingested"] = {
+                "df": df, "records": records, "csv_cols": csv_cols,
+                "sql_cols": sql_cols, "target_col": target_col, "batch_size": batch_size
+            }
+            st.success(f"Ingested **{len(records)}** records with 16-byte salts. Tamper target column: **`{target_col}`**")
+
+    if "ingested" in st.session_state:
+        ing = st.session_state["ingested"]
+        preview_rows = []
+        for r in ing["records"][:10]:
+            row_preview = {
+                "Index": r["record_index"],
+                ing["target_col"]: r[ing["target_col"]],
+                "Salt (128-bit)": r["salt_hex"][:16] + "...",
+                "Keccak-256 Leaf": "0x" + hash_record(r, ing["csv_cols"], keccak256).hex()[:20] + "...",
+                "BLAKE3 Leaf": "0x" + hash_record(r, ing["csv_cols"], blake3_256).hex()[:20] + "..."
+            }
+            preview_rows.append(row_preview)
+        st.dataframe(pd.DataFrame(preview_rows), use_container_width=True)
+
+# ------------------------------------------------------------------------------
+# TAB 2: MODULES 2, 3, 4 — DUAL-HASH MERKLE TREES & EVM ANCHORING
+# ------------------------------------------------------------------------------
+with tab2:
+    st.subheader("Step 2: Build Keccak-256 & BLAKE3 Merkle Trees and Anchor Both on EVM")
+    if "ingested" not in st.session_state:
+        st.warning("⬅️ Please ingest a dataset in **Step 1** first.")
+    else:
+        ing = st.session_state["ingested"]
+        if st.button("Seal Baseline & Anchor Both Merkle Roots (Keccak-256 + BLAKE3)", type="primary"):
+            records = ing["records"]
+            csv_cols = ing["csv_cols"]
+            sql_cols = ing["sql_cols"]
+
+            # 1. Module 2: Centralized SHA-256 Baseline
+            t0 = time.perf_counter()
+            central_conn, central_anchor = setup_central_baseline(records, csv_cols, sql_cols)
+            central_ms = (time.perf_counter() - t0) * 1000
+
+            # 2. Module 3A: Keccak-256 Salted Merkle Tree
+            t1 = time.perf_counter()
+            k_leaves = [hash_record(r, csv_cols, keccak256) for r in records]
+            k_tree = build_merkle_tree(k_leaves, keccak256)
+            k_root = k_tree[-1][0]
+            k_tree_ms = (time.perf_counter() - t1) * 1000
+
+            # 3. Module 3B: BLAKE3 Salted Merkle Tree
+            t2 = time.perf_counter()
+            b_leaves = [hash_record(r, csv_cols, blake3_256) for r in records]
+            b_tree = build_merkle_tree(b_leaves, blake3_256)
+            b_root = b_tree[-1][0]
+            b_tree_ms = (time.perf_counter() - t2) * 1000
+
+            # 4. Module 4: Anchor BOTH roots to Local EVM Smart Contract
+            k_batch_id = st.session_state.get("next_batch_id", 1)
+            b_batch_id = k_batch_id + 1
+            st.session_state["next_batch_id"] = b_batch_id + 1
+
+            t3 = time.perf_counter()
+            tx_k = contract.functions.anchorRoot(k_batch_id, k_root, len(records)).transact({"from": owner})
+            rec_k = w3.eth.wait_for_transaction_receipt(tx_k)
+            k_anchor_ms = (time.perf_counter() - t3) * 1000
+
+            t4 = time.perf_counter()
+            tx_b = contract.functions.anchorRoot(b_batch_id, b_root, len(records)).transact({"from": owner})
+            rec_b = w3.eth.wait_for_transaction_receipt(tx_b)
+            b_anchor_ms = (time.perf_counter() - t4) * 1000
+
+            st.session_state["sealed"] = {
+                "keccak": {
+                    "batch_id": k_batch_id,
+                    "tree": k_tree,
+                    "root": k_root,
+                    "tx_hash": "0x" + rec_k.transactionHash.hex().removeprefix("0x"),
+                    "gas_used": rec_k.gasUsed,
+                    "tree_ms": k_tree_ms,
+                    "anchor_ms": k_anchor_ms
+                },
+                "blake3": {
+                    "batch_id": b_batch_id,
+                    "tree": b_tree,
+                    "root": b_root,
+                    "tx_hash": "0x" + rec_b.transactionHash.hex().removeprefix("0x"),
+                    "gas_used": rec_b.gasUsed,
+                    "tree_ms": b_tree_ms,
+                    "anchor_ms": b_anchor_ms
+                },
+                "central_conn": central_conn,
+                "central_anchor": central_anchor,
+                "central_ms": central_ms
+            }
+            st.success(f"Anchored **Keccak-256 (Batch #{k_batch_id})** and **BLAKE3 (Batch #{b_batch_id})** on-chain!")
+
+        if "sealed" in st.session_state:
+            s = st.session_state["sealed"]
+            k = s["keccak"]
+            b = s["blake3"]
+
+            # Side-by-side Performance & Gas Metrics
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Keccak-256 Tree Build", f"{k['tree_ms']:.2f} ms")
+            m2.metric("BLAKE3 Tree Build", f"{b['tree_ms']:.2f} ms", delta=f"{k['tree_ms']/max(b['tree_ms'], 1e-6):.1f}x faster")
+            m3.metric("Keccak-256 Anchor Gas", f"{k['gas_used']:,}")
+            m4.metric("BLAKE3 Anchor Gas", f"{b['gas_used']:,}")
+
+            col_k, col_b = st.columns(2)
+            with col_k:
+                st.info(f"**⛓️ On-Chain Keccak-256 Anchor (Batch #{k['batch_id']})**")
+                onchain_k = contract.functions.getBatch(k["batch_id"]).call()
+                st.json({
+                    "algorithm": "Keccak-256",
+                    "batchId": k["batch_id"],
+                    "merkleRoot": "0x" + bytes(onchain_k[0]).hex(),
+                    "recordCount": onchain_k[1],
+                    "gasUsed": k["gas_used"],
+                    "txHash": k["tx_hash"]
+                })
+            with col_b:
+                st.success(f"**⛓️ On-Chain BLAKE3 Anchor (Batch #{b['batch_id']})**")
+                onchain_b = contract.functions.getBatch(b["batch_id"]).call()
+                st.json({
+                    "algorithm": "BLAKE3",
+                    "batchId": b["batch_id"],
+                    "merkleRoot": "0x" + bytes(onchain_b[0]).hex(),
+                    "recordCount": onchain_b[1],
+                    "gasUsed": b["gas_used"],
+                    "txHash": b["tx_hash"]
+                })
+
+            with st.expander("View Centralized SQLite Anchor (Module 2 — SHA-256)"):
+                st.json(s["central_anchor"])
+
+# ------------------------------------------------------------------------------
+# TAB 3: MODULE 5 — ATTACK SIMULATION & DUAL-HASH SECURITY AUDIT
+# ------------------------------------------------------------------------------
+with tab3:
+    st.subheader("Step 3: Live Attack Simulation & Security Audit")
+    if "sealed" not in st.session_state:
+        st.warning("⬅️ Please seal and anchor the batches in **Step 2** first.")
+    else:
+        ing = st.session_state["ingested"]
+        s = st.session_state["sealed"]
+        
+        scenario = st.selectbox("Select Attack Scenario to Execute", [
+            "Control: Authentic (No Tampering)",
+            "Level 1 (SQL Edit): Silent Record Modification",
+            "Level 1 (SQL Edit): Record Deletion",
+            "Level 2 (Insider DB Re-hash): Modify Record + Recompute Hash Chain & Local Meta",
+            "Level 2 (Insider DB Re-hash): Tail Truncation (Drop Last 5 Logs) + Recompute Meta",
+            "Level 3 (Full Compromise): Modify + Re-hash DB + Overwrite Centralized Anchor & Attempt EVM Overwrite"
+        ])
+
+        if st.button("🚀 Launch Attack & Audit All Systems", type="primary"):
+            records_copy = [dict(r) for r in ing["records"]]
+            csv_cols = ing["csv_cols"]
+            sql_cols = ing["sql_cols"]
+            target_col = ing["target_col"]
+            target_sql = sql_cols[csv_cols.index(target_col)]
+
+            sim_conn = sqlite3.connect(":memory:")
+            s["central_conn"].backup(sim_conn)
+            sim_anchor = dict(s["central_anchor"])
+            evm_attack_log = None
+
+            if "Level 1" in scenario and "Modification" in scenario:
+                idx = len(records_copy) // 2
+                tampered_val = records_copy[idx][target_col] + " [TAMPERED]"
+                records_copy[idx][target_col] = tampered_val
+                sim_conn.execute(f"UPDATE logs SET {target_sql}=? WHERE idx=?", (tampered_val, idx))
+                sim_conn.commit()
+
+            elif "Level 1" in scenario and "Deletion" in scenario:
+                idx = len(records_copy) // 2
+                del records_copy[idx]
+                sim_conn.execute("DELETE FROM logs WHERE idx=?", (idx,))
+                sim_conn.commit()
+
+            elif "Level 2" in scenario and "Modify" in scenario:
+                idx = len(records_copy) // 2
+                records_copy[idx][target_col] += " [INSIDER_EDIT]"
+                sim_conn.close()
+                sim_conn, _ = setup_central_baseline(records_copy, csv_cols, sql_cols)
+
+            elif "Level 2" in scenario and "Tail Truncation" in scenario:
+                records_copy = records_copy[:-TRUNCATE_K]
+                sim_conn.close()
+                sim_conn, _ = setup_central_baseline(records_copy, csv_cols, sql_cols)
+
+            elif "Level 3" in scenario:
+                idx = len(records_copy) // 2
+                records_copy[idx][target_col] += " [ROOT_COMPROMISE]"
+                sim_conn.close()
+                sim_conn, forged_anchor = setup_central_baseline(records_copy, csv_cols, sql_cols)
+                sim_anchor = forged_anchor
+
+                forged_root = b"\xff" * 32
+                attempts = []
+                for role, acct in [("External Attacker", attacker_account), ("Compromised Owner", owner)]:
+                    try:
+                        tx = contract.functions.anchorRoot(s["keccak"]["batch_id"], forged_root, len(records_copy)).transact({"from": acct})
+                        w3.eth.wait_for_transaction_receipt(tx)
+                        attempts.append(f"❌ {role}: Overwrite succeeded!")
+                    except Exception as e:
+                        attempts.append(f"🛡️ {role}: REVERTED by Smart Contract ({str(e).splitlines()[0][:65]}...)")
+                evm_attack_log = attempts
+
+            # Audit Centralized Baseline
+            res_chain = verify_central(sim_conn, sim_anchor, csv_cols, sql_cols, mode="chain_only")
+            res_local = verify_central(sim_conn, sim_anchor, csv_cols, sql_cols, mode="chain_merkle_local")
+            res_anc   = verify_central(sim_conn, sim_anchor, csv_cols, sql_cols, mode="anchored")
+            sim_conn.close()
+
+            # Audit Keccak-256 On-Chain Anchor
+            t_k = time.perf_counter()
+            onchain_k_root, onchain_k_count, _, _ = contract.functions.getBatch(s["keccak"]["batch_id"]).call()
+            cand_k_leaves = [hash_record(r, csv_cols, keccak256) for r in records_copy]
+            cand_k_root = build_merkle_tree(cand_k_leaves, keccak256)[-1][0]
+            k_authentic = (cand_k_root == bytes(onchain_k_root)) and (len(records_copy) == onchain_k_count)
+            k_audit_ms = (time.perf_counter() - t_k) * 1000
+
+            # Audit BLAKE3 On-Chain Anchor
+            t_b = time.perf_counter()
+            onchain_b_root, onchain_b_count, _, _ = contract.functions.getBatch(s["blake3"]["batch_id"]).call()
+            cand_b_leaves = [hash_record(r, csv_cols, blake3_256) for r in records_copy]
+            cand_b_root = build_merkle_tree(cand_b_leaves, blake3_256)[-1][0]
+            b_authentic = (cand_b_root == bytes(onchain_b_root)) and (len(records_copy) == onchain_b_count)
+            b_audit_ms = (time.perf_counter() - t_b) * 1000
+
+            st.divider()
+            if evm_attack_log:
+                st.markdown("#### 🔒 Smart Contract On-Chain Defense Log")
+                for line in evm_attack_log:
+                    st.write(line)
+
+            c1, c2, c3 = st.columns(3)
+            with c1:
+                st.markdown("### 🏢 Centralized (SHA-256)")
+                st.write(f"**`chain_only`:** {'🚨 TAMPERED' if res_chain['tampered'] else '✅ PASSED (Bypassed!)' if 'Control' not in scenario else '✅ AUTHENTIC'}")
+                st.write(f"**`chain_merkle_local`:** {'🚨 TAMPERED' if res_local['tampered'] else '✅ PASSED (Bypassed!)' if 'Control' not in scenario else '✅ AUTHENTIC'}")
+                st.write(f"**`anchored`:** {'🚨 TAMPERED' if res_anc['tampered'] else '✅ PASSED (Bypassed!)' if 'Control' not in scenario else '✅ AUTHENTIC'}")
+                if res_anc["reasons"]:
+                    st.caption(f"Flags: {res_anc['reasons']}")
+
+            with c2:
+                st.markdown("### ⛓️ Keccak-256 EVM Anchor")
+                if k_authentic:
+                    st.success("✅ AUTHENTIC")
+                else:
+                    st.error("🚨 TAMPERING DETECTED")
+                st.code(f"On-Chain:  0x{bytes(onchain_k_root).hex()[:24]}...\nCandidate: 0x{cand_k_root.hex()[:24]}...\nLatency:   {k_audit_ms:.2f} ms")
+
+            with c3:
+                st.markdown("### ⚡ BLAKE3 EVM Anchor")
+                if b_authentic:
+                    st.success("✅ AUTHENTIC")
+                else:
+                    st.error("🚨 TAMPERING DETECTED")
+                st.code(f"On-Chain:  0x{bytes(onchain_b_root).hex()[:24]}...\nCandidate: 0x{cand_b_root.hex()[:24]}...\nLatency:   {b_audit_ms:.2f} ms")
+
+# ------------------------------------------------------------------------------
+# TAB 4: DUAL O(log N) MERKLE INCLUSION PROOFS
+# ------------------------------------------------------------------------------
+with tab4:
+    st.subheader("Step 4: Dual $O(\log N)$ Single-Record Merkle Inclusion Proof")
+    st.write("Verify a single log record simultaneously against both the **Keccak-256** and **BLAKE3** on-chain Merkle roots.")
+    
+    if "sealed" not in st.session_state:
+        st.warning("⬅️ Please seal and anchor the batches in **Step 2** first.")
+    else:
+        ing = st.session_state["ingested"]
+        s = st.session_state["sealed"]
+        records = ing["records"]
+        target_col = ing["target_col"]
+
+        leaf_idx = st.number_input("Select Record Index to Audit", min_value=0, max_value=len(records)-1, value=0)
+        record_to_check = dict(records[leaf_idx])
+        
+        edited_content = st.text_input(
+            f"Record #{leaf_idx} (`{target_col}`) — Edit text below to test tamper rejection:",
+            value=record_to_check[target_col]
+        )
+        record_to_check[target_col] = edited_content
+
+        if st.button("Verify Dual Merkle Inclusion Proofs (Keccak-256 & BLAKE3)", type="primary"):
+            # Keccak-256 Proof
+            t_k = time.perf_counter()
+            onchain_k_root, _, _, _ = contract.functions.getBatch(s["keccak"]["batch_id"]).call()
+            k_leaf = hash_record(record_to_check, ing["csv_cols"], keccak256)
+            k_proof = generate_merkle_proof(s["keccak"]["tree"], leaf_idx)
+            k_valid = verify_merkle_proof(k_leaf, k_proof, bytes(onchain_k_root), keccak256)
+            k_ms = (time.perf_counter() - t_k) * 1000
+
+            # BLAKE3 Proof
+            t_b = time.perf_counter()
+            onchain_b_root, _, _, _ = contract.functions.getBatch(s["blake3"]["batch_id"]).call()
+            b_leaf = hash_record(record_to_check, ing["csv_cols"], blake3_256)
+            b_proof = generate_merkle_proof(s["blake3"]["tree"], leaf_idx)
+            b_valid = verify_merkle_proof(b_leaf, b_proof, bytes(onchain_b_root), blake3_256)
+            b_ms = (time.perf_counter() - t_b) * 1000
+
+            col1, col2 = st.columns(2)
+            with col1:
+                st.markdown("#### ⛓️ Keccak-256 Inclusion Proof")
+                if k_valid:
+                    st.success(f"✅ **AUTHENTIC** ({len(k_proof)} steps, {k_ms:.3f} ms)")
+                else:
+                    st.error("🚨 **TAMPERED** — Root mismatch!")
+                with st.expander("View Keccak-256 Audit Path"):
+                    st.json([{"step": i+1, "side": side, "hash": "0x" + h} for i, (side, h) in enumerate(k_proof)])
+
+            with col2:
+                st.markdown("#### ⚡ BLAKE3 Inclusion Proof")
+                if b_valid:
+                    st.success(f"✅ **AUTHENTIC** ({len(b_proof)} steps, {b_ms:.3f} ms)")
+                else:
+                    st.error("🚨 **TAMPERED** — Root mismatch!")
+                with st.expander("View BLAKE3 Audit Path"):
+                    st.json([{"step": i+1, "side": side, "hash": "0x" + h} for i, (side, h) in enumerate(b_proof)])
