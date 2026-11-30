@@ -411,6 +411,13 @@ def init_evm():
     contract = w3.eth.contract(address=receipt.contractAddress, abi=contract_interface["abi"])
     return w3, contract, owner, attacker, receipt.gasUsed
 
+def get_next_available_batch_id(contract) -> int:
+    """Query on-chain state directly so batch IDs never collide across Streamlit sessions."""
+    candidate = contract.functions.totalBatches().call() + 1
+    while contract.functions.batchExists(candidate).call():
+        candidate += 1
+    return candidate
+
 # ==============================================================================
 # NAVIGATION HELPER
 # ==============================================================================
@@ -435,6 +442,8 @@ with st.sidebar:
     st.code(f"Contract: {contract.address}\nOwner:    {owner[:10]}...\nAttacker: {attacker_account[:10]}...\nDeploy Gas: {deploy_gas:,}", language="text")
     st.divider()
     st.markdown("### Pipeline Progress")
+    if "dataset_name" in st.session_state:
+        st.write(f"📄 File: `{st.session_state['dataset_name']}`")
     st.write("✅ Step 1: Ingested" if "ingested" in st.session_state else "⬜ Step 1: Pending Ingestion")
     st.write("✅ Step 2: Anchored On-Chain" if "sealed" in st.session_state else "⬜ Step 2: Pending Anchor")
     st.divider()
@@ -468,6 +477,7 @@ if selected_step == STEP_LABELS[0]:
         if st.session_state.get("dataset_sig") != file_sig:
             st.session_state["raw_df"] = pd.read_csv(uploaded_file)
             st.session_state["dataset_sig"] = file_sig
+            st.session_state["dataset_name"] = uploaded_file.name
             default_n = min(300, len(st.session_state["raw_df"]))
             st.session_state["batch_slider"] = default_n
             st.session_state["batch_text"] = str(default_n)
@@ -480,17 +490,19 @@ if selected_step == STEP_LABELS[0]:
         ]
         st.session_state["raw_df"] = pd.DataFrame(sample_data)
         st.session_state["dataset_sig"] = "sample:300"
+        st.session_state["dataset_name"] = "Built-in Sample Logs (300 rows)"
         st.session_state["batch_slider"] = 300
         st.session_state["batch_text"] = "300"
 
     if "raw_df" in st.session_state:
         raw_df = st.session_state["raw_df"]
         total_rows = len(raw_df)
+        active_name = st.session_state.get("dataset_name", "Uploaded Dataset")
 
         if total_rows == 0:
             st.error("❌ The uploaded dataset is empty (0 rows). Please upload a valid CSV with at least 1 row.")
         else:
-            st.caption(f"Loaded dataset contains **{total_rows:,}** total rows (valid ingestion range: **1** to **{total_rows:,}**).")
+            st.info(f"📄 **Active Dataset in Memory:** `{active_name}` — **{total_rows:,}** total rows (valid ingestion range: **1** to **{total_rows:,}**).")
 
             def on_slider_change():
                 st.session_state["batch_text"] = str(st.session_state["batch_slider"])
@@ -717,39 +729,44 @@ elif selected_step == STEP_LABELS[1]:
             k_root = ing["k_root"]
             b_root = ing["b_root"]
 
-            k_batch_id = st.session_state.get("next_batch_id", 1)
-            b_batch_id = k_batch_id + 1
-            st.session_state["next_batch_id"] = b_batch_id + 1
+            if not records or k_root == b"\x00" * 32 or b_root == b"\x00" * 32:
+                st.error("❌ Cannot anchor an empty batch or zero Merkle root.")
+            else:
+                try:
+                    # Query on-chain contract directly so batchId never collides across sessions
+                    k_batch_id = get_next_available_batch_id(contract)
+                    t3 = time.perf_counter()
+                    tx_k = contract.functions.anchorRoot(k_batch_id, k_root, len(records)).transact({"from": owner})
+                    rec_k = w3.eth.wait_for_transaction_receipt(tx_k)
+                    k_anchor_ms = (time.perf_counter() - t3) * 1000
 
-            t3 = time.perf_counter()
-            tx_k = contract.functions.anchorRoot(k_batch_id, k_root, len(records)).transact({"from": owner})
-            rec_k = w3.eth.wait_for_transaction_receipt(tx_k)
-            k_anchor_ms = (time.perf_counter() - t3) * 1000
+                    b_batch_id = get_next_available_batch_id(contract)
+                    t4 = time.perf_counter()
+                    tx_b = contract.functions.anchorRoot(b_batch_id, b_root, len(records)).transact({"from": owner})
+                    rec_b = w3.eth.wait_for_transaction_receipt(tx_b)
+                    b_anchor_ms = (time.perf_counter() - t4) * 1000
 
-            t4 = time.perf_counter()
-            tx_b = contract.functions.anchorRoot(b_batch_id, b_root, len(records)).transact({"from": owner})
-            rec_b = w3.eth.wait_for_transaction_receipt(tx_b)
-            b_anchor_ms = (time.perf_counter() - t4) * 1000
-
-            st.session_state["sealed"] = {
-                "keccak": {
-                    "batch_id": k_batch_id,
-                    "tree": ing["k_tree"],
-                    "root": k_root,
-                    "tx_hash": "0x" + rec_k.transactionHash.hex().removeprefix("0x"),
-                    "gas_used": rec_k.gasUsed,
-                    "anchor_ms": k_anchor_ms
-                },
-                "blake3": {
-                    "batch_id": b_batch_id,
-                    "tree": ing["b_tree"],
-                    "root": b_root,
-                    "tx_hash": "0x" + rec_b.transactionHash.hex().removeprefix("0x"),
-                    "gas_used": rec_b.gasUsed,
-                    "anchor_ms": b_anchor_ms
-                }
-            }
-            st.success(f"Anchored **Keccak-256 (Batch #{k_batch_id})** and **BLAKE3 (Batch #{b_batch_id})** on-chain!")
+                    st.session_state["sealed"] = {
+                        "keccak": {
+                            "batch_id": k_batch_id,
+                            "tree": ing["k_tree"],
+                            "root": k_root,
+                            "tx_hash": "0x" + rec_k.transactionHash.hex().removeprefix("0x"),
+                            "gas_used": rec_k.gasUsed,
+                            "anchor_ms": k_anchor_ms
+                        },
+                        "blake3": {
+                            "batch_id": b_batch_id,
+                            "tree": ing["b_tree"],
+                            "root": b_root,
+                            "tx_hash": "0x" + rec_b.transactionHash.hex().removeprefix("0x"),
+                            "gas_used": rec_b.gasUsed,
+                            "anchor_ms": b_anchor_ms
+                        }
+                    }
+                    st.success(f"Anchored **Keccak-256 (Batch #{k_batch_id})** and **BLAKE3 (Batch #{b_batch_id})** on-chain!")
+                except Exception as e:
+                    st.error(f"❌ Smart Contract Transaction Reverted: `{e}`")
 
         if "sealed" in st.session_state:
             s = st.session_state["sealed"]
@@ -790,7 +807,6 @@ elif selected_step == STEP_LABELS[1]:
                     "txHash": b["tx_hash"]
                 })
 
-    # Persistent Back & Next Navigation
     st.divider()
     nav_col1, _, nav_col2 = st.columns([1, 3, 1])
     with nav_col1:
@@ -929,7 +945,6 @@ elif selected_step == STEP_LABELS[2]:
                     st.error("🚨 TAMPERING DETECTED")
                 st.code(f"On-Chain:  0x{bytes(onchain_b_root).hex()[:24]}...\nCandidate: 0x{cand_b_root.hex()[:24]}...\nLatency:   {b_audit_ms:.2f} ms")
 
-    # Persistent Back & Next Navigation
     st.divider()
     nav_col1, _, nav_col2 = st.columns([1, 3, 1])
     with nav_col1:
@@ -1002,7 +1017,6 @@ elif selected_step == STEP_LABELS[3]:
                 with st.expander("View BLAKE3 Audit Path"):
                     st.json([{"step": i+1, "side": side, "hash": "0x" + h} for i, (side, h) in enumerate(b_proof)])
 
-    # Persistent Back Navigation
     st.divider()
     nav_col1, _, nav_col2 = st.columns([1, 3, 1])
     with nav_col1:
