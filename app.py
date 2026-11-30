@@ -23,6 +23,13 @@ GENESIS = "00" * 32
 SALT_BYTES = 16
 TRUNCATE_K = 5
 
+STEP_LABELS = [
+    "1️⃣ Ingestion & All 3 Hashes (SHA-256 / Keccak / BLAKE3)",
+    "2️⃣ EVM Smart Contract Anchoring",
+    "3️⃣ Attack Simulation & Audit",
+    "4️⃣ Dual O(log N) Inclusion Proof"
+]
+
 def keccak256(data: bytes) -> bytes:
     h = keccak.new(digest_bits=256)
     h.update(data)
@@ -52,7 +59,7 @@ def ingest_dataframe(df: pd.DataFrame, seed: int = 42):
     records = []
     for idx, row in df.iterrows():
         rec = {col: row[col] for col in csv_cols}
-        rec["record_index"] = idx
+        rec["record_index"] = int(idx)
         rec["salt_hex"] = rng.randbytes(SALT_BYTES).hex()
         records.append(rec)
     return df, records, csv_cols, sql_cols, target_col
@@ -89,6 +96,7 @@ def setup_central_baseline(records, csv_cols, sql_cols):
     prev = GENESIS
     entry_hashes = []
     entry_hex_list = []
+    chain_hex_list = []
     for pos, rec in enumerate(records):
         fields = tuple(rec[c] for c in csv_cols)
         e = sha256_entry_hash_hex(fields, csv_cols)
@@ -96,6 +104,7 @@ def setup_central_baseline(records, csv_cols, sql_cols):
         conn.execute(insert_sql, (pos, *fields, e, prev, c))
         entry_hashes.append(bytes.fromhex(e))
         entry_hex_list.append(e)
+        chain_hex_list.append(c)
         prev = c
     
     root_hex = sha256_merkle_root(entry_hashes).hex()
@@ -104,12 +113,13 @@ def setup_central_baseline(records, csv_cols, sql_cols):
     conn.commit()
     
     anchor = {
+        "algorithm": "SHA-256 (Centralized Chain)",
         "count": len(records),
         "head_hash": prev,
         "merkle_root": root_hex,
         "sealed_at_unix": int(time.time())
     }
-    return conn, anchor, entry_hex_list
+    return conn, anchor, entry_hex_list, chain_hex_list
 
 def verify_central(conn, anchor, csv_cols, sql_cols, mode="anchored"):
     t0 = time.perf_counter()
@@ -192,6 +202,82 @@ def verify_merkle_proof(leaf_hash, proof, trusted_root: bytes, hash_fn) -> bool:
         current = hash_fn(sibling + current) if side == "left" else hash_fn(current + sibling)
     return current == trusted_root
 
+# --- Helper: Build Downloadable Export Payloads (Combined & Separate) ---
+def build_export_bundles(ing: dict):
+    records = ing["records"]
+    csv_cols = ing["csv_cols"]
+
+    combined_records = []
+    sha_records = []
+    keccak_records = []
+    blake3_records = []
+
+    for idx, r in enumerate(records):
+        plaintext_obj = {col: r[col] for col in csv_cols}
+        sha_entry = ing["sha_entry_hexes"][idx]
+        sha_chain = ing["sha_chain_hexes"][idx]
+        k_hex = ing["k_leaves"][idx].hex()
+        b_hex = ing["b_leaves"][idx].hex()
+
+        combined_records.append({
+            "record_index": r["record_index"],
+            "original_plaintext": plaintext_obj,
+            "salt_hex": r["salt_hex"],
+            "hashed_outputs": {
+                "sha256_entry_hash": sha_entry,
+                "sha256_chain_hash": sha_chain,
+                "keccak256_leaf_hash": k_hex,
+                "blake3_leaf_hash": b_hex
+            }
+        })
+
+        sha_records.append({
+            "record_index": r["record_index"],
+            "original_plaintext": plaintext_obj,
+            "hashed_output": {
+                "sha256_entry_hash": sha_entry,
+                "sha256_chain_hash": sha_chain
+            }
+        })
+
+        keccak_records.append({
+            "record_index": r["record_index"],
+            "original_plaintext": plaintext_obj,
+            "salt_hex": r["salt_hex"],
+            "hashed_output": {
+                "keccak256_leaf_hash": k_hex
+            }
+        })
+
+        blake3_records.append({
+            "record_index": r["record_index"],
+            "original_plaintext": plaintext_obj,
+            "salt_hex": r["salt_hex"],
+            "hashed_output": {
+                "blake3_leaf_hash": b_hex
+            }
+        })
+
+    combined_json = json.dumps({
+        "metadata": {
+            "centralized_sha256": ing["central_anchor"],
+            "keccak256": ing["k_meta"],
+            "blake3": ing["b_meta"]
+        },
+        "records": combined_records
+    }, indent=2, ensure_ascii=False)
+
+    sha_json = json.dumps({"metadata": ing["central_anchor"], "records": sha_records}, indent=2, ensure_ascii=False)
+    keccak_json = json.dumps({"metadata": ing["k_meta"], "records": keccak_records}, indent=2, ensure_ascii=False)
+    blake3_json = json.dumps({"metadata": ing["b_meta"], "records": blake3_records}, indent=2, ensure_ascii=False)
+
+    return {
+        "combined_json": combined_json,
+        "sha_json": sha_json,
+        "keccak_json": keccak_json,
+        "blake3_json": blake3_json
+    }
+
 # --- Module 4: Local EVM Smart Contract ---
 SOLIDITY_SOURCE = r'''
 // SPDX-License-Identifier: MIT
@@ -258,6 +344,15 @@ def init_evm():
     return w3, contract, owner, attacker, receipt.gasUsed
 
 # ==============================================================================
+# NAVIGATION HELPER (SUPPORTS BOTH TOP TAB BAR & BOTTOM "NEXT" BUTTONS)
+# ==============================================================================
+if "active_step" not in st.session_state:
+    st.session_state["active_step"] = STEP_LABELS[0]
+
+def go_to_step(step_index: int):
+    st.session_state["active_step"] = STEP_LABELS[step_index]
+
+# ==============================================================================
 # STREAMLIT UI & INTERACTIVE WORKFLOW
 # ==============================================================================
 st.title("🛡️ Blockchain-Based Log Integrity Verification System")
@@ -271,21 +366,28 @@ with st.sidebar:
     st.success("Connected (`eth-tester`)")
     st.code(f"Contract: {contract.address}\nOwner:    {owner[:10]}...\nAttacker: {attacker_account[:10]}...\nDeploy Gas: {deploy_gas:,}", language="text")
     st.divider()
+    st.markdown("### Pipeline Progress")
+    st.write("✅ Step 1: Ingested" if "ingested" in st.session_state else "⬜ Step 1: Pending Ingestion")
+    st.write("✅ Step 2: Anchored On-Chain" if "sealed" in st.session_state else "⬜ Step 2: Pending Anchor")
+    st.divider()
     st.markdown("### Active Hash Pipelines")
     st.markdown("- **SHA-256:** Centralized SQLite baseline chain\n- **Keccak-256:** 256-bit EVM-native sponge hash\n- **BLAKE3:** 256-bit parallel Merkle-tree hash")
 
-tab1, tab2, tab3, tab4 = st.tabs([
-    "1️⃣ Ingestion & All 3 Hashes (SHA-256 / Keccak / BLAKE3)",
-    "2️⃣ EVM Smart Contract Anchoring",
-    "3️⃣ Attack Simulation & Audit",
-    "4️⃣ Dual $O(\log N)$ Inclusion Proof"
-])
+# Interactive Step Navigation Bar (replaces static st.tabs so "Next ➡️" buttons work)
+selected_step = st.radio(
+    "Workflow Stage",
+    STEP_LABELS,
+    key="active_step",
+    horizontal=True,
+    label_visibility="collapsed"
+)
+st.divider()
 
 # ------------------------------------------------------------------------------
-# TAB 1: MODULE 1, 2 & 3 — INGESTION, BASELINE & ALL 3 HASH METADATA
+# STEP 1: MODULE 1, 2 & 3 — INGESTION, BASELINE, ALL 3 HASHES & DOWNLOADS
 # ------------------------------------------------------------------------------
-with tab1:
-    st.subheader("Step 1: Ingest Logs, Compute All 3 Hash Pipelines & Compare Batch Metadata")
+if selected_step == STEP_LABELS[0]:
+    st.subheader("Step 1: Ingest Logs, Compute All 3 Hash Pipelines & Export Results")
     col1, col2 = st.columns([2, 1])
     with col1:
         uploaded_file = st.file_uploader("Upload Structured Log CSV", type=["csv"])
@@ -294,7 +396,6 @@ with tab1:
         st.write("")
         use_sample = st.button("Load Built-in Sample Logs (300 rows)", use_container_width=True)
 
-    # Track dataset source changes to reset batch size defaults cleanly
     if uploaded_file is not None:
         file_sig = f"upload:{uploaded_file.name}:{uploaded_file.size}"
         if st.session_state.get("dataset_sig") != file_sig:
@@ -324,7 +425,6 @@ with tab1:
         else:
             st.caption(f"Loaded dataset contains **{total_rows:,}** total rows (valid ingestion range: **1** to **{total_rows:,}**).")
 
-            # Callbacks to keep slider and typed text box synchronized
             def on_slider_change():
                 st.session_state["batch_text"] = str(st.session_state["batch_slider"])
 
@@ -337,14 +437,12 @@ with tab1:
                 except ValueError:
                     pass
 
-            # Ensure initial state keys exist and stay within [1, total_rows]
             if "batch_slider" not in st.session_state:
                 init_val = min(300, total_rows)
                 st.session_state["batch_slider"] = init_val
                 st.session_state["batch_text"] = str(init_val)
             else:
-                clamped = max(1, min(int(st.session_state["batch_slider"]), total_rows))
-                st.session_state["batch_slider"] = clamped
+                st.session_state["batch_slider"] = max(1, min(int(st.session_state["batch_slider"]), total_rows))
 
             ctrl_col1, ctrl_col2 = st.columns([3, 1])
             with ctrl_col1:
@@ -363,12 +461,11 @@ with tab1:
 
             with ctrl_col2:
                 typed_input = st.text_input(
-                    f"Enter Exact Rows (1 – {total_rows:,})",
+                    f"Or Type Exact Rows (1 – {total_rows:,})",
                     key="batch_text",
                     on_change=on_text_change
                 )
 
-            # Validate typed input strictly against [1, total_rows]
             valid_batch_size = None
             validation_error = None
             try:
@@ -393,22 +490,18 @@ with tab1:
                 subset_df = raw_df.iloc[:valid_batch_size].copy()
                 sealed_ts = int(time.time())
                 
-                # 1. Module 1: Ingestion & Salt Generation
                 df, records, csv_cols, sql_cols, target_col = ingest_dataframe(subset_df, seed=42)
                 
-                # 2. Module 2: Centralized SHA-256 Baseline
                 t_sha = time.perf_counter()
-                central_conn, central_anchor, sha_entry_hexes = setup_central_baseline(records, csv_cols, sql_cols)
+                central_conn, central_anchor, sha_entry_hexes, sha_chain_hexes = setup_central_baseline(records, csv_cols, sql_cols)
                 sha_ms = (time.perf_counter() - t_sha) * 1000
 
-                # 3. Module 3A: Keccak-256 Leaves & Merkle Tree
                 t_k = time.perf_counter()
                 k_leaves = [hash_record(r, csv_cols, keccak256) for r in records]
                 k_tree = build_merkle_tree(k_leaves, keccak256)
                 k_root = k_tree[-1][0]
                 k_ms = (time.perf_counter() - t_k) * 1000
 
-                # 4. Module 3B: BLAKE3 Leaves & Merkle Tree
                 t_b = time.perf_counter()
                 b_leaves = [hash_record(r, csv_cols, blake3_256) for r in records]
                 b_tree = build_merkle_tree(b_leaves, blake3_256)
@@ -433,7 +526,7 @@ with tab1:
                     "computed_at_unix": sealed_ts
                 }
 
-                st.session_state["ingested"] = {
+                ing_payload = {
                     "df": df,
                     "records": records,
                     "csv_cols": csv_cols,
@@ -443,6 +536,7 @@ with tab1:
                     "central_conn": central_conn,
                     "central_anchor": central_anchor,
                     "sha_entry_hexes": sha_entry_hexes,
+                    "sha_chain_hexes": sha_chain_hexes,
                     "k_leaves": k_leaves,
                     "k_tree": k_tree,
                     "k_root": k_root,
@@ -453,12 +547,15 @@ with tab1:
                     "b_meta": b_meta,
                     "timings": {"sha_ms": sha_ms, "k_ms": k_ms, "b_ms": b_ms}
                 }
+                ing_payload["exports"] = build_export_bundles(ing_payload)
+                st.session_state["ingested"] = ing_payload
                 st.session_state.pop("sealed", None)
                 st.success(f"Ingested **{len(records):,}** of **{total_rows:,}** records and computed all 3 cryptographic digests & Merkle roots! Target column: **`{target_col}`**")
 
     if "ingested" in st.session_state:
         ing = st.session_state["ingested"]
         t = ing["timings"]
+        exports = ing["exports"]
 
         c1, c2, c3 = st.columns(3)
         c1.metric("Centralized SHA-256 DB Seal", f"{t['sha_ms']:.2f} ms")
@@ -489,13 +586,57 @@ with tab1:
                 st.markdown("**⚡ BLAKE3 Merkle Metadata**")
                 st.json(ing["b_meta"])
 
+        # --- NEW: Download Section (Combined + 3 Separate Files) ---
+        st.markdown("### 📥 Export Cryptographic Output (Metadata + Plaintext + Hashed Digests)")
+        st.caption("Download the complete batch containing metadata, original plaintext fields, and hashed outputs either combined in one file or separated by algorithm.")
+
+        dl_col1, dl_col2, dl_col3, dl_col4 = st.columns(4)
+        with dl_col1:
+            st.download_button(
+                label="📦 Combined (All 3 Hashes)",
+                data=exports["combined_json"],
+                file_name=f"combined_hashes_N{ing['batch_size']}.json",
+                mime="application/json",
+                use_container_width=True
+            )
+        with dl_col2:
+            st.download_button(
+                label="🏢 SHA-256 Only",
+                data=exports["sha_json"],
+                file_name=f"sha256_baseline_N{ing['batch_size']}.json",
+                mime="application/json",
+                use_container_width=True
+            )
+        with dl_col3:
+            st.download_button(
+                label="⛓️ Keccak-256 Only",
+                data=exports["keccak_json"],
+                file_name=f"keccak256_output_N{ing['batch_size']}.json",
+                mime="application/json",
+                use_container_width=True
+            )
+        with dl_col4:
+            st.download_button(
+                label="⚡ BLAKE3 Only",
+                data=exports["blake3_json"],
+                file_name=f"blake3_output_N{ing['batch_size']}.json",
+                mime="application/json",
+                use_container_width=True
+            )
+
+        st.divider()
+        nav_col1, nav_col2 = st.columns([4, 1])
+        with nav_col2:
+            st.button("Next: EVM Anchoring ➡️", type="primary", use_container_width=True, on_click=go_to_step, args=(1,))
+
 # ------------------------------------------------------------------------------
-# TAB 2: MODULE 4 — EVM SMART CONTRACT ANCHORING
+# STEP 2: MODULE 4 — EVM SMART CONTRACT ANCHORING
 # ------------------------------------------------------------------------------
-with tab2:
+elif selected_step == STEP_LABELS[1]:
     st.subheader("Step 2: Anchor Keccak-256 & BLAKE3 Merkle Roots onto Ethereum Smart Contract")
     if "ingested" not in st.session_state:
-        st.warning("⬅️ Please ingest and hash a dataset in **Step 1** first.")
+        st.warning("⬅️ Please complete **Step 1 (Ingestion & Hashing)** first before anchoring on-chain.")
+        st.button("⬅️ Back to Step 1", on_click=go_to_step, args=(0,))
     else:
         ing = st.session_state["ingested"]
         if st.button("Anchor Both Merkle Roots to Blockchain (LogRegistry)", type="primary"):
@@ -576,13 +717,21 @@ with tab2:
                     "txHash": b["tx_hash"]
                 })
 
+            st.divider()
+            nav_col1, _, nav_col2 = st.columns([1, 3, 1])
+            with nav_col1:
+                st.button("⬅️ Previous: Step 1", use_container_width=True, on_click=go_to_step, args=(0,))
+            with nav_col2:
+                st.button("Next: Attack Simulation ➡️", type="primary", use_container_width=True, on_click=go_to_step, args=(2,))
+
 # ------------------------------------------------------------------------------
-# TAB 3: MODULE 5 — ATTACK SIMULATION & DUAL-HASH SECURITY AUDIT
+# STEP 3: MODULE 5 — ATTACK SIMULATION & DUAL-HASH SECURITY AUDIT
 # ------------------------------------------------------------------------------
-with tab3:
+elif selected_step == STEP_LABELS[2]:
     st.subheader("Step 3: Live Attack Simulation & Security Audit")
     if "sealed" not in st.session_state:
-        st.warning("⬅️ Please anchor the Merkle roots in **Step 2** first.")
+        st.warning("⬅️ Please complete **Step 2 (EVM Anchoring)** first before running attack simulations.")
+        st.button("⬅️ Back to Step 2", on_click=go_to_step, args=(1,))
     else:
         ing = st.session_state["ingested"]
         s = st.session_state["sealed"]
@@ -625,18 +774,18 @@ with tab3:
                 idx = len(records_copy) // 2
                 records_copy[idx][target_col] += " [INSIDER_EDIT]"
                 sim_conn.close()
-                sim_conn, _, _ = setup_central_baseline(records_copy, csv_cols, sql_cols)
+                sim_conn, _, _, _ = setup_central_baseline(records_copy, csv_cols, sql_cols)
 
             elif "Level 2" in scenario and "Tail Truncation" in scenario:
                 records_copy = records_copy[:-TRUNCATE_K]
                 sim_conn.close()
-                sim_conn, _, _ = setup_central_baseline(records_copy, csv_cols, sql_cols)
+                sim_conn, _, _, _ = setup_central_baseline(records_copy, csv_cols, sql_cols)
 
             elif "Level 3" in scenario:
                 idx = len(records_copy) // 2
                 records_copy[idx][target_col] += " [ROOT_COMPROMISE]"
                 sim_conn.close()
-                sim_conn, forged_anchor, _ = setup_central_baseline(records_copy, csv_cols, sql_cols)
+                sim_conn, forged_anchor, _, _ = setup_central_baseline(records_copy, csv_cols, sql_cols)
                 sim_anchor = forged_anchor
 
                 forged_root = b"\xff" * 32
@@ -650,13 +799,11 @@ with tab3:
                         attempts.append(f"🛡️ {role}: REVERTED by Smart Contract ({str(e).splitlines()[0][:65]}...)")
                 evm_attack_log = attempts
 
-            # Audit Centralized Baseline (SHA-256)
             res_chain = verify_central(sim_conn, sim_anchor, csv_cols, sql_cols, mode="chain_only")
             res_local = verify_central(sim_conn, sim_anchor, csv_cols, sql_cols, mode="chain_merkle_local")
             res_anc   = verify_central(sim_conn, sim_anchor, csv_cols, sql_cols, mode="anchored")
             sim_conn.close()
 
-            # Audit Keccak-256 On-Chain Anchor
             t_k = time.perf_counter()
             onchain_k_root, onchain_k_count, _, _ = contract.functions.getBatch(s["keccak"]["batch_id"]).call()
             cand_k_leaves = [hash_record(r, csv_cols, keccak256) for r in records_copy]
@@ -664,7 +811,6 @@ with tab3:
             k_authentic = (cand_k_root == bytes(onchain_k_root)) and (len(records_copy) == onchain_k_count)
             k_audit_ms = (time.perf_counter() - t_k) * 1000
 
-            # Audit BLAKE3 On-Chain Anchor
             t_b = time.perf_counter()
             onchain_b_root, onchain_b_count, _, _ = contract.functions.getBatch(s["blake3"]["batch_id"]).call()
             cand_b_leaves = [hash_record(r, csv_cols, blake3_256) for r in records_copy]
@@ -703,15 +849,23 @@ with tab3:
                     st.error("🚨 TAMPERING DETECTED")
                 st.code(f"On-Chain:  0x{bytes(onchain_b_root).hex()[:24]}...\nCandidate: 0x{cand_b_root.hex()[:24]}...\nLatency:   {b_audit_ms:.2f} ms")
 
+        st.divider()
+        nav_col1, _, nav_col2 = st.columns([1, 3, 1])
+        with nav_col1:
+            st.button("⬅️ Previous: Step 2", use_container_width=True, on_click=go_to_step, args=(1,))
+        with nav_col2:
+            st.button("Next: Inclusion Proof ➡️", type="primary", use_container_width=True, on_click=go_to_step, args=(3,))
+
 # ------------------------------------------------------------------------------
-# TAB 4: DUAL O(log N) MERKLE INCLUSION PROOFS
+# STEP 4: DUAL O(log N) MERKLE INCLUSION PROOFS
 # ------------------------------------------------------------------------------
-with tab4:
+elif selected_step == STEP_LABELS[3]:
     st.subheader("Step 4: Dual $O(\log N)$ Single-Record Merkle Inclusion Proof")
     st.write("Verify a single log record simultaneously against both the **Keccak-256** and **BLAKE3** on-chain Merkle roots.")
     
     if "sealed" not in st.session_state:
-        st.warning("⬅️ Please anchor the Merkle roots in **Step 2** first.")
+        st.warning("⬅️ Please complete **Step 2 (EVM Anchoring)** first before running inclusion proofs.")
+        st.button("⬅️ Back to Step 2", on_click=go_to_step, args=(1,))
     else:
         ing = st.session_state["ingested"]
         s = st.session_state["sealed"]
@@ -728,7 +882,6 @@ with tab4:
         record_to_check[target_col] = edited_content
 
         if st.button("Verify Dual Merkle Inclusion Proofs (Keccak-256 & BLAKE3)", type="primary"):
-            # Keccak-256 Proof
             t_k = time.perf_counter()
             onchain_k_root, _, _, _ = contract.functions.getBatch(s["keccak"]["batch_id"]).call()
             k_leaf = hash_record(record_to_check, ing["csv_cols"], keccak256)
@@ -736,7 +889,6 @@ with tab4:
             k_valid = verify_merkle_proof(k_leaf, k_proof, bytes(onchain_k_root), keccak256)
             k_ms = (time.perf_counter() - t_k) * 1000
 
-            # BLAKE3 Proof
             t_b = time.perf_counter()
             onchain_b_root, _, _, _ = contract.functions.getBatch(s["blake3"]["batch_id"]).call()
             b_leaf = hash_record(record_to_check, ing["csv_cols"], blake3_256)
@@ -762,3 +914,10 @@ with tab4:
                     st.error("🚨 **TAMPERED** — Root mismatch!")
                 with st.expander("View BLAKE3 Audit Path"):
                     st.json([{"step": i+1, "side": side, "hash": "0x" + h} for i, (side, h) in enumerate(b_proof)])
+
+        st.divider()
+        nav_col1, _, nav_col2 = st.columns([1, 3, 1])
+        with nav_col1:
+            st.button("⬅️ Previous: Step 3", use_container_width=True, on_click=go_to_step, args=(2,))
+        with nav_col2:
+            st.button("🔄 Back to Step 1", use_container_width=True, on_click=go_to_step, args=(0,))
