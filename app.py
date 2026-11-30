@@ -23,13 +23,6 @@ GENESIS = "00" * 32
 SALT_BYTES = 16
 TRUNCATE_K = 5
 
-STEP_LABELS = [
-    "1️⃣ Ingestion & All 3 Hashes (SHA-256 / Keccak / BLAKE3)",
-    "2️⃣ EVM Smart Contract Anchoring",
-    "3️⃣ Attack Simulation & Audit",
-    "4️⃣ Dual O(log N) Inclusion Proof"
-]
-
 def keccak256(data: bytes) -> bytes:
     h = keccak.new(digest_bits=256)
     h.update(data)
@@ -202,24 +195,37 @@ def verify_merkle_proof(leaf_hash, proof, trusted_root: bytes, hash_fn) -> bool:
         current = hash_fn(sibling + current) if side == "left" else hash_fn(current + sibling)
     return current == trusted_root
 
-# --- Helper: Build Downloadable Export Payloads (Combined & Separate) ---
+# --- Helper: Build Downloadable Export Payloads (JSON & CSV, Combined & Separate) ---
 def build_export_bundles(ing: dict):
     records = ing["records"]
     csv_cols = ing["csv_cols"]
 
-    combined_records = []
-    sha_records = []
-    keccak_records = []
-    blake3_records = []
+    # JSON structures
+    combined_records_json = []
+    sha_records_json = []
+    keccak_records_json = []
+    blake3_records_json = []
+
+    # Flat CSV rows (include batch metadata + plaintext columns + hashed digests)
+    combined_rows_csv = []
+    sha_rows_csv = []
+    keccak_rows_csv = []
+    blake3_rows_csv = []
+
+    sha_meta = ing["central_anchor"]
+    k_meta = ing["k_meta"]
+    b_meta = ing["b_meta"]
 
     for idx, r in enumerate(records):
         plaintext_obj = {col: r[col] for col in csv_cols}
+        plaintext_prefixed = {f"plaintext_{col}": r[col] for col in csv_cols}
         sha_entry = ing["sha_entry_hexes"][idx]
         sha_chain = ing["sha_chain_hexes"][idx]
         k_hex = ing["k_leaves"][idx].hex()
         b_hex = ing["b_leaves"][idx].hex()
 
-        combined_records.append({
+        # --- JSON Records ---
+        combined_records_json.append({
             "record_index": r["record_index"],
             "original_plaintext": plaintext_obj,
             "salt_hex": r["salt_hex"],
@@ -231,7 +237,7 @@ def build_export_bundles(ing: dict):
             }
         })
 
-        sha_records.append({
+        sha_records_json.append({
             "record_index": r["record_index"],
             "original_plaintext": plaintext_obj,
             "hashed_output": {
@@ -240,7 +246,7 @@ def build_export_bundles(ing: dict):
             }
         })
 
-        keccak_records.append({
+        keccak_records_json.append({
             "record_index": r["record_index"],
             "original_plaintext": plaintext_obj,
             "salt_hex": r["salt_hex"],
@@ -249,7 +255,7 @@ def build_export_bundles(ing: dict):
             }
         })
 
-        blake3_records.append({
+        blake3_records_json.append({
             "record_index": r["record_index"],
             "original_plaintext": plaintext_obj,
             "salt_hex": r["salt_hex"],
@@ -258,24 +264,84 @@ def build_export_bundles(ing: dict):
             }
         })
 
-    combined_json = json.dumps({
-        "metadata": {
-            "centralized_sha256": ing["central_anchor"],
-            "keccak256": ing["k_meta"],
-            "blake3": ing["b_meta"]
-        },
-        "records": combined_records
-    }, indent=2, ensure_ascii=False)
+        # --- Flat CSV Rows ---
+        combined_rows_csv.append({
+            "record_index": r["record_index"],
+            **plaintext_prefixed,
+            "salt_hex": r["salt_hex"],
+            "sha256_entry_hash": sha_entry,
+            "sha256_chain_hash": sha_chain,
+            "keccak256_leaf_hash": k_hex,
+            "blake3_leaf_hash": b_hex,
+            "meta_batch_count": sha_meta["count"],
+            "meta_sha256_head_hash": sha_meta["head_hash"],
+            "meta_sha256_merkle_root": sha_meta["merkle_root"],
+            "meta_keccak256_merkle_root": k_meta["merkle_root"],
+            "meta_blake3_merkle_root": b_meta["merkle_root"],
+            "meta_tree_height": k_meta["tree_height"],
+            "meta_sealed_at_unix": sha_meta["sealed_at_unix"]
+        })
 
-    sha_json = json.dumps({"metadata": ing["central_anchor"], "records": sha_records}, indent=2, ensure_ascii=False)
-    keccak_json = json.dumps({"metadata": ing["k_meta"], "records": keccak_records}, indent=2, ensure_ascii=False)
-    blake3_json = json.dumps({"metadata": ing["b_meta"], "records": blake3_records}, indent=2, ensure_ascii=False)
+        sha_rows_csv.append({
+            "record_index": r["record_index"],
+            **plaintext_prefixed,
+            "sha256_entry_hash": sha_entry,
+            "sha256_chain_hash": sha_chain,
+            "meta_algorithm": sha_meta["algorithm"],
+            "meta_batch_count": sha_meta["count"],
+            "meta_head_hash": sha_meta["head_hash"],
+            "meta_merkle_root": sha_meta["merkle_root"],
+            "meta_sealed_at_unix": sha_meta["sealed_at_unix"]
+        })
+
+        keccak_rows_csv.append({
+            "record_index": r["record_index"],
+            **plaintext_prefixed,
+            "salt_hex": r["salt_hex"],
+            "keccak256_leaf_hash": k_hex,
+            "meta_algorithm": k_meta["algorithm"],
+            "meta_batch_count": k_meta["count"],
+            "meta_merkle_root": k_meta["merkle_root"],
+            "meta_tree_height": k_meta["tree_height"],
+            "meta_computed_at_unix": k_meta["computed_at_unix"]
+        })
+
+        blake3_rows_csv.append({
+            "record_index": r["record_index"],
+            **plaintext_prefixed,
+            "salt_hex": r["salt_hex"],
+            "blake3_leaf_hash": b_hex,
+            "meta_algorithm": b_meta["algorithm"],
+            "meta_batch_count": b_meta["count"],
+            "meta_merkle_root": b_meta["merkle_root"],
+            "meta_tree_height": b_meta["tree_height"],
+            "meta_computed_at_unix": b_meta["computed_at_unix"]
+        })
 
     return {
-        "combined_json": combined_json,
-        "sha_json": sha_json,
-        "keccak_json": keccak_json,
-        "blake3_json": blake3_json
+        "JSON": {
+            "combined": json.dumps({
+                "metadata": {
+                    "centralized_sha256": sha_meta,
+                    "keccak256": k_meta,
+                    "blake3": b_meta
+                },
+                "records": combined_records_json
+            }, indent=2, ensure_ascii=False),
+            "sha256": json.dumps({"metadata": sha_meta, "records": sha_records_json}, indent=2, ensure_ascii=False),
+            "keccak256": json.dumps({"metadata": k_meta, "records": keccak_records_json}, indent=2, ensure_ascii=False),
+            "blake3": json.dumps({"metadata": b_meta, "records": blake3_records_json}, indent=2, ensure_ascii=False),
+            "ext": "json",
+            "mime": "application/json"
+        },
+        "CSV": {
+            "combined": pd.DataFrame(combined_rows_csv).to_csv(index=False),
+            "sha256": pd.DataFrame(sha_rows_csv).to_csv(index=False),
+            "keccak256": pd.DataFrame(keccak_rows_csv).to_csv(index=False),
+            "blake3": pd.DataFrame(blake3_rows_csv).to_csv(index=False),
+            "ext": "csv",
+            "mime": "text/csv"
+        }
     }
 
 # --- Module 4: Local EVM Smart Contract ---
@@ -344,8 +410,15 @@ def init_evm():
     return w3, contract, owner, attacker, receipt.gasUsed
 
 # ==============================================================================
-# NAVIGATION HELPER (SUPPORTS BOTH TOP TAB BAR & BOTTOM "NEXT" BUTTONS)
+# NAVIGATION HELPER
 # ==============================================================================
+STEP_LABELS = [
+    "1️⃣ Ingestion & All 3 Hashes (SHA-256 / Keccak / BLAKE3)",
+    "2️⃣ EVM Smart Contract Anchoring",
+    "3️⃣ Attack Simulation & Audit",
+    "4️⃣ Dual O(log N) Inclusion Proof"
+]
+
 if "active_step" not in st.session_state:
     st.session_state["active_step"] = STEP_LABELS[0]
 
@@ -373,7 +446,6 @@ with st.sidebar:
     st.markdown("### Active Hash Pipelines")
     st.markdown("- **SHA-256:** Centralized SQLite baseline chain\n- **Keccak-256:** 256-bit EVM-native sponge hash\n- **BLAKE3:** 256-bit parallel Merkle-tree hash")
 
-# Interactive Step Navigation Bar (replaces static st.tabs so "Next ➡️" buttons work)
 selected_step = st.radio(
     "Workflow Stage",
     STEP_LABELS,
@@ -586,41 +658,49 @@ if selected_step == STEP_LABELS[0]:
                 st.markdown("**⚡ BLAKE3 Merkle Metadata**")
                 st.json(ing["b_meta"])
 
-        # --- NEW: Download Section (Combined + 3 Separate Files) ---
+        # --- Download Section with File Format Selector (JSON vs. CSV) ---
         st.markdown("### 📥 Export Cryptographic Output (Metadata + Plaintext + Hashed Digests)")
-        st.caption("Download the complete batch containing metadata, original plaintext fields, and hashed outputs either combined in one file or separated by algorithm.")
+        fmt_choice = st.radio(
+            "Select Preferred Export File Format:",
+            options=["JSON", "CSV"],
+            horizontal=True,
+            help="JSON preserves nested metadata + record objects; CSV outputs a flat spreadsheet table with metadata columns."
+        )
+        selected_bundle = exports[fmt_choice]
+        ext = selected_bundle["ext"]
+        mime = selected_bundle["mime"]
 
         dl_col1, dl_col2, dl_col3, dl_col4 = st.columns(4)
         with dl_col1:
             st.download_button(
-                label="📦 Combined (All 3 Hashes)",
-                data=exports["combined_json"],
-                file_name=f"combined_hashes_N{ing['batch_size']}.json",
-                mime="application/json",
+                label=f"📦 Combined All 3 (.{ext})",
+                data=selected_bundle["combined"],
+                file_name=f"combined_hashes_N{ing['batch_size']}.{ext}",
+                mime=mime,
                 use_container_width=True
             )
         with dl_col2:
             st.download_button(
-                label="🏢 SHA-256 Only",
-                data=exports["sha_json"],
-                file_name=f"sha256_baseline_N{ing['batch_size']}.json",
-                mime="application/json",
+                label=f"🏢 SHA-256 Only (.{ext})",
+                data=selected_bundle["sha256"],
+                file_name=f"sha256_baseline_N{ing['batch_size']}.{ext}",
+                mime=mime,
                 use_container_width=True
             )
         with dl_col3:
             st.download_button(
-                label="⛓️ Keccak-256 Only",
-                data=exports["keccak_json"],
-                file_name=f"keccak256_output_N{ing['batch_size']}.json",
-                mime="application/json",
+                label=f"⛓️ Keccak-256 Only (.{ext})",
+                data=selected_bundle["keccak256"],
+                file_name=f"keccak256_output_N{ing['batch_size']}.{ext}",
+                mime=mime,
                 use_container_width=True
             )
         with dl_col4:
             st.download_button(
-                label="⚡ BLAKE3 Only",
-                data=exports["blake3_json"],
-                file_name=f"blake3_output_N{ing['batch_size']}.json",
-                mime="application/json",
+                label=f"⚡ BLAKE3 Only (.{ext})",
+                data=selected_bundle["blake3"],
+                file_name=f"blake3_output_N{ing['batch_size']}.{ext}",
+                mime=mime,
                 use_container_width=True
             )
 
