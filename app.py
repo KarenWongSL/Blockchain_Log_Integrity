@@ -23,6 +23,13 @@ GENESIS = "00" * 32
 SALT_BYTES = 16
 TRUNCATE_K = 5
 
+STEP_LABELS = [
+    "1️⃣ Ingestion & All 3 Hashes (SHA-256 / Keccak / BLAKE3)",
+    "2️⃣ EVM Smart Contract Anchoring",
+    "3️⃣ Attack Simulation & Audit",
+    "4️⃣ Dual O(log N) Inclusion Proof"
+]
+
 def keccak256(data: bytes) -> bytes:
     h = keccak.new(digest_bits=256)
     h.update(data)
@@ -206,7 +213,7 @@ def build_export_bundles(ing: dict):
     keccak_records_json = []
     blake3_records_json = []
 
-    # Flat CSV rows (include batch metadata + plaintext columns + hashed digests)
+    # Flat CSV rows (preserve exact original column names + hashed digests + metadata)
     combined_rows_csv = []
     sha_rows_csv = []
     keccak_rows_csv = []
@@ -218,7 +225,6 @@ def build_export_bundles(ing: dict):
 
     for idx, r in enumerate(records):
         plaintext_obj = {col: r[col] for col in csv_cols}
-        plaintext_prefixed = {f"plaintext_{col}": r[col] for col in csv_cols}
         sha_entry = ing["sha_entry_hexes"][idx]
         sha_chain = ing["sha_chain_hexes"][idx]
         k_hex = ing["k_leaves"][idx].hex()
@@ -264,10 +270,10 @@ def build_export_bundles(ing: dict):
             }
         })
 
-        # --- Flat CSV Rows ---
+        # --- Flat CSV Rows (Original Column Names Preserved) ---
         combined_rows_csv.append({
             "record_index": r["record_index"],
-            **plaintext_prefixed,
+            **plaintext_obj,
             "salt_hex": r["salt_hex"],
             "sha256_entry_hash": sha_entry,
             "sha256_chain_hash": sha_chain,
@@ -284,7 +290,7 @@ def build_export_bundles(ing: dict):
 
         sha_rows_csv.append({
             "record_index": r["record_index"],
-            **plaintext_prefixed,
+            **plaintext_obj,
             "sha256_entry_hash": sha_entry,
             "sha256_chain_hash": sha_chain,
             "meta_algorithm": sha_meta["algorithm"],
@@ -296,7 +302,7 @@ def build_export_bundles(ing: dict):
 
         keccak_rows_csv.append({
             "record_index": r["record_index"],
-            **plaintext_prefixed,
+            **plaintext_obj,
             "salt_hex": r["salt_hex"],
             "keccak256_leaf_hash": k_hex,
             "meta_algorithm": k_meta["algorithm"],
@@ -308,7 +314,7 @@ def build_export_bundles(ing: dict):
 
         blake3_rows_csv.append({
             "record_index": r["record_index"],
-            **plaintext_prefixed,
+            **plaintext_obj,
             "salt_hex": r["salt_hex"],
             "blake3_leaf_hash": b_hex,
             "meta_algorithm": b_meta["algorithm"],
@@ -412,13 +418,6 @@ def init_evm():
 # ==============================================================================
 # NAVIGATION HELPER
 # ==============================================================================
-STEP_LABELS = [
-    "1️⃣ Ingestion & All 3 Hashes (SHA-256 / Keccak / BLAKE3)",
-    "2️⃣ EVM Smart Contract Anchoring",
-    "3️⃣ Attack Simulation & Audit",
-    "4️⃣ Dual O(log N) Inclusion Proof"
-]
-
 if "active_step" not in st.session_state:
     st.session_state["active_step"] = STEP_LABELS[0]
 
@@ -664,7 +663,7 @@ if selected_step == STEP_LABELS[0]:
             "Select Preferred Export File Format:",
             options=["JSON", "CSV"],
             horizontal=True,
-            help="JSON preserves nested metadata + record objects; CSV outputs a flat spreadsheet table with metadata columns."
+            help="JSON preserves nested metadata + record objects; CSV outputs a flat spreadsheet table with original field names and metadata columns."
         )
         selected_bundle = exports[fmt_choice]
         ext = selected_bundle["ext"]
